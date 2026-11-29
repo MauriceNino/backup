@@ -56,7 +56,7 @@ services:
       - '-allowfrom=backup'
       - '-listenip=0.0.0.0'
       - '-allowGET=^(/v[0-9.]+)?/(version|containers/json|containers/[a-zA-Z0-9_.-]+/json|events|exec/[a-f0-9]+/json)$$'
-      - '-allowPOST=^(/v[0-9.]+)?/(containers/[a-zA-Z0-9_.-]+/exec|exec/[a-f0-9]+/start)$$'
+      - '-allowPOST=^(/v[0-9.]+)?/(containers/[a-zA-Z0-9_.-]+/(exec|stop|start)|exec/[a-f0-9]+/start)$$'
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     networks:
@@ -126,8 +126,8 @@ docker compose exec backup backup run shop-app
 ```
 
 Every container that you want to back up needs its data mounted into the backup container, see
-[Reading the data](concepts#reading-the-data). Add [hooks](hooks) to containers that need to be quiet while they are
-backed up.
+[Reading the data](concepts#reading-the-data). To get files back, see [Listing and restoring](restore). Add
+[hooks](hooks) to containers that need to be quiet while they are backed up.
 
 <Callout type="warn">
   Database dumps (`backup.dump: postgres`) are not available yet, and a job that uses them fails when it runs. Until

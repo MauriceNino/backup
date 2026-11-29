@@ -85,6 +85,29 @@ for a `direct` one. With `--all`, jobs that don't use the location are left out,
 A manual run doesn't know about a scheduled run of the same job that is going on at the same time. restic copes with
 that, but the hooks of the two runs overlap, so wait for the scheduled one to finish.
 
+## backup snapshots, files, diff, restore
+
+Listing and restoring has its own page: [Listing and restoring](restore).
+
+```bash
+backup snapshots [JOB] [--location NAME]
+backup files JOB [SNAPSHOT] [PATH] [--location NAME]
+backup diff JOB SNAPSHOT1 SNAPSHOT2 [--location NAME]
+backup restore JOB [SNAPSHOT] [--location NAME] [--path PATH...] [--to DIR | --in-place] [--yes] [--dry-run] [--no-keep]
+```
+
+They read the primary location of the job, or the one named by `--location`. They work without Docker access, if the
+location is named or the defaults say which one it is.
+
+## backup restic
+
+```bash
+backup restic LOCATION -- ARGS...
+```
+
+Runs restic with the repository and credentials of a location, for anything the other commands don't do. The exit code
+is restic's.
+
 ## backup check
 
 ```bash

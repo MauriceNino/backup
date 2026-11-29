@@ -8,12 +8,13 @@ import signal
 import subprocess
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol, cast
 
 from backup.config.model import Location
 from backup.config.types import Retention
+from backup.snapshots import SnapshotInfo, parse_snapshots
 
 log = logging.getLogger("backup")
 
@@ -130,6 +131,7 @@ def _run(
     cancel: threading.Event | None,
     timeout: float | None = None,
     stop_on: str | None = None,
+    on_status: Callable[[dict[str, Any]], None] | None = None,
 ) -> _Completed:
     try:
         process = subprocess.Popen(  # noqa: S603
@@ -151,7 +153,11 @@ def _run(
         assert process.stdout is not None
         for line in process.stdout:
             # Progress is a line per second, only the rest is of interest
-            if '"message_type":"status"' not in line:
+            if '"message_type":"status"' in line:
+                if on_status is not None:
+                    for message in _messages([line]):
+                        on_status(message)
+            else:
                 done.stdout.append(line.rstrip("\n"))
 
     def read_stderr() -> None:
@@ -184,6 +190,42 @@ def _run(
     for reader in readers:
         reader.join()
     return done
+
+
+def _stream(args: Sequence[str], env: Mapping[str, str]) -> Iterator[str]:
+    """The lines restic prints, as it prints them: a listing can have millions of them. Raises ResticError when it
+    fails, and stops restic when the caller stops reading."""
+    try:
+        process = subprocess.Popen(  # noqa: S603
+            ["restic", *args],  # noqa: S607
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            env=dict(env),
+            text=True,
+            errors="replace",
+        )
+    except OSError as error:
+        raise ResticError(f"can't run restic: {error.strerror}") from None
+    assert process.stdout is not None
+    assert process.stderr is not None
+    errors: list[str] = []
+    drain = threading.Thread(target=lambda: errors.append(process.stderr.read()), daemon=True)  # pyright: ignore[reportOptionalMemberAccess]
+    drain.start()
+    finished = False
+    try:
+        for line in process.stdout:
+            yield line.rstrip("\n")
+        finished = True
+    finally:
+        if not finished:
+            process.send_signal(signal.SIGINT)
+        process.stdout.close()
+        code = process.wait()
+        drain.join()
+    if code != 0:
+        text = "".join(errors).strip() or f"exit code {code}"
+        raise ResticError(text if len(text) < 800 else text[:800] + "...")
 
 
 def _messages(lines: Sequence[str]) -> list[dict[str, Any]]:
@@ -313,10 +355,12 @@ class Repository:
             raise ResticError(f"restic copy from {source.name} failed: {_problem(done)}")
 
     def forget(self, job: str, retention: Retention) -> None:
-        """Apply the retention of this job here. Grouping by tags keeps jobs from touching each other's snapshots."""
+        """Apply the retention of this job here. The tag limits it to the snapshots of the job, so jobs don't touch each
+        other's. All of those are one group: grouping by tags would split a job whose mounts changed (the tags say where
+        the data came from) into groups that each keep their own."""
         if retention.is_empty:
             return
-        done = self._call("forget", "--tag", job_tag(job), "--group-by", "tags", *retention.restic_args(), "--quiet")
+        done = self._call("forget", "--tag", job_tag(job), "--group-by", "", *retention.restic_args(), "--quiet")
         if done.code != 0:
             raise ResticError(f"restic forget failed: {_problem(done)}")
 
@@ -332,3 +376,73 @@ class Repository:
         done = self._call(*args)
         if done.code != 0:
             raise ResticError(f"restic check failed: {_problem(done)}")
+
+    # Reading
+
+    def snapshots(self, job: str | None = None) -> list[SnapshotInfo]:
+        """The snapshots of one job, or of all jobs, oldest first."""
+        if not self.exists():
+            return []
+        args = ["snapshots", "--json", "--group-by", ""]
+        if job is not None:
+            args += ["--tag", job_tag(job)]
+        done = self._call(*args)
+        if done.code != 0:
+            raise ResticError(f"restic snapshots failed on {self.name}: {_problem(done)}")
+        found = parse_snapshots(json.loads("".join(done.stdout) or "[]"), self.name)
+        return found if job is not None else [s for s in found if s.job is not None]
+
+    def node_type(self, snapshot: str, path: str) -> str | None:
+        """`dir`, `file`, ... for a path in a snapshot, None if it isn't there."""
+        for line in _stream(["ls", snapshot, "--json", "--", path], self._env):
+            for message in _messages([line]):
+                if message.get("struct_type") == "node" and message.get("path") == path:
+                    return str(message.get("type"))
+        return None
+
+    def ls(self, snapshot: str, subfolder: str, path: str = "/") -> Iterator[dict[str, Any]]:
+        """Everything below `path` in a folder of a snapshot, as restic's nodes (paths relative to the folder)."""
+        args = ["ls", f"{snapshot}:{subfolder}", "--json", "--recursive", "--", path]
+        for line in _stream(args, self._env):
+            for message in _messages([line]):
+                if message.get("struct_type") == "node":
+                    yield message
+
+    def diff(self, first: str, second: str) -> Iterator[dict[str, Any]]:
+        """The changes between two snapshots, and a final `statistics` message."""
+        for line in _stream(["diff", "--json", first, second], self._env):
+            yield from _messages([line])
+
+    def restore(
+        self,
+        snapshot: str,
+        subfolder: str,
+        target: str,
+        includes: Sequence[str] = (),
+        on_progress: Callable[[float], None] | None = None,
+    ) -> int:
+        """Restore a folder of a snapshot (or parts of it, `includes` are relative to it) into `target`. Returns the
+        number of files and folders restored."""
+
+        def status(message: dict[str, Any]) -> None:
+            percent = message.get("percent_done")
+            if on_progress is not None and isinstance(percent, (int, float)):
+                on_progress(float(percent))
+
+        args = ["restore", f"{snapshot}:{subfolder}", "--target", target, "--json"]
+        for include in includes:
+            args.append(f"--include={include}")
+        done = _run(args, self._env, self._cancel, on_status=status)
+        if done.code != 0:
+            raise ResticError(f"restic restore failed: {_problem(done)}")
+        summaries = [m for m in _messages(done.stdout) if m.get("message_type") == "summary"]
+        restored = summaries[-1].get("files_restored") if summaries else None
+        return restored if isinstance(restored, int) else 0
+
+
+def run_raw(location: Location, args: Sequence[str]) -> int:
+    """restic with the credentials of a location and the terminal of the caller. Returns its exit code."""
+    try:
+        return subprocess.run(["restic", *args], env=restic_env(location), check=False).returncode  # noqa: S603, S607
+    except OSError as error:
+        raise ResticError(f"can't run restic: {error.strerror}") from None

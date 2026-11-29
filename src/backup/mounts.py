@@ -42,22 +42,27 @@ def _within(path: str, base: str) -> str | None:
 
 
 def _find_local(target_mount: Mount, own: Sequence[Mount]) -> tuple[Mount, str] | None:
-    """The own mount that shows the data of `target_mount`, with the path of the data inside it."""
+    """The own mount that shows the data of `target_mount`, with the path of the data inside it. When the same data is
+    mounted more than once, a writable mount wins over a read-only one: that is how a restore in place gets its way
+    (see `backup restore`), without changing anything for backups."""
     best: tuple[Mount, str] | None = None
+    best_rank: tuple[int, bool] = (-1, False)
     for mount in own:
         if target_mount.kind == "volume":
-            if mount.kind == "volume" and mount.name == target_mount.name:
-                return mount, mount.destination
-            continue
-        if mount.kind != "bind":
-            continue
-        inside = _within(target_mount.source, mount.source)
-        if inside is None:
-            continue
-        local = posixpath.join(mount.destination, inside) if inside else mount.destination
-        # The most specific bind mount wins
-        if best is None or len(mount.source) > len(best[0].source):
-            best = (mount, local)
+            if mount.kind != "volume" or mount.name != target_mount.name:
+                continue
+            rank, local = (0, not mount.read_only), mount.destination
+        else:
+            if mount.kind != "bind":
+                continue
+            inside = _within(target_mount.source, mount.source)
+            if inside is None:
+                continue
+            # The most specific bind mount wins
+            rank = (len(mount.source), not mount.read_only)
+            local = posixpath.join(mount.destination, inside) if inside else mount.destination
+        if rank > best_rank:
+            best, best_rank = (mount, local), rank
     return best
 
 

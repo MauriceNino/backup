@@ -12,13 +12,15 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 from backup import get_version
+from backup.cli_data import add_parsers, run_data_command
 from backup.commands import CommandResult
 from backup.config.loader import load_global_config
 from backup.config.model import GlobalConfig
+from backup.discovery import discover_jobs
 from backup.docker.client import DockerSource, DockerUnavailableError
 from backup.errors import ConfigProblems
 from backup.healthcheck import problems as health_problems
-from backup.jobs import Job, build_jobs
+from backup.jobs import Job
 from backup.render import render_config, render_jobs
 from backup.run import JobRunner, RunOutcome
 from backup.scheduler import Scheduler, Task
@@ -41,6 +43,7 @@ def build_parser() -> argparse.ArgumentParser:
     check = commands.add_parser("check", help="check the repositories of the locations")
     check.add_argument("--location", metavar="NAME", help="only check this location")
     commands.add_parser("healthcheck", help="exit 1 if a job failed or is overdue")
+    add_parsers(commands)
     return parser
 
 
@@ -50,12 +53,6 @@ def _out(text: str) -> None:
 
 def _err(text: str) -> None:
     sys.stderr.write(text)
-
-
-def discover_jobs(config: GlobalConfig, source: DockerSource) -> list[Job]:
-    labelled = source.labelled(include_stopped=config.include_stopped.value)
-    own, own_error = source.own()
-    return build_jobs(config, labelled, own, own_error, source.find)
 
 
 def discover(config: GlobalConfig, env: Mapping[str, str]) -> tuple[list[Job] | None, str | None]:
@@ -261,6 +258,26 @@ def cmd_healthcheck(env: Mapping[str, str]) -> int:
     return 1 if found else 0
 
 
+def cmd_data(command: str, args: argparse.Namespace, env: Mapping[str, str]) -> int:
+    config = _load(env)
+    if config is None:
+        return 1
+    _logging()
+    cancel = threading.Event()
+
+    def interrupt(_signum: int, _frame: object) -> None:
+        cancel.set()
+
+    signal.signal(signal.SIGINT, interrupt)
+    signal.signal(signal.SIGTERM, interrupt)
+    try:
+        return run_data_command(command, args, config, env, cancel)
+    except BrokenPipeError:
+        # `backup files ... | head`
+        sys.stderr.close()
+        return 0
+
+
 def main(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -276,6 +293,8 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None
             return cmd_run(env, args.jobs, args.all, args.location)
         case "check":
             return cmd_check(env, args.location)
+        case "snapshots" | "files" | "diff" | "restore" | "restic":
+            return cmd_data(args.command, args, env)
         case "healthcheck":
             return cmd_healthcheck(env)
         case _:

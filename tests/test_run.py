@@ -169,7 +169,7 @@ class TestSingleLocation:
         paths, excludes, tags = log.backups["local"]
         assert paths == ["/sources/uploads"]
         assert excludes == ["*.jar", "!/sources/uploads/plugins/*.jar"]
-        assert tags == ["job:shop-db"]
+        assert tags == ["job:shop-db", "src:/sources/uploads=/var/www/uploads"]
         assert outcome.snapshot_id == "snap-local"
         assert log.envs["f1"]["BACKUP_RESULT"] == "success"
         assert log.envs["f1"]["BACKUP_SNAPSHOT_ID"] == "snap-local"

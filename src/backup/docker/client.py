@@ -9,6 +9,7 @@ used, which is what the socket proxy allowlist in the docs permits:
 - `GET /containers/{id}/json`
 - `GET /events`
 - `POST /containers/{id}/exec`, `POST /exec/{id}/start` and `GET /exec/{id}/json`, to run hook commands
+- `POST /containers/{id}/stop` and `POST /containers/{id}/start`, to restore in place
 """
 
 import logging
@@ -39,10 +40,21 @@ class DockerUnavailableError(Exception):
     """The Docker API can't be reached, or the proxy doesn't allow what we ask."""
 
 
+class ContainerActionError(Exception):
+    """Docker refused to stop or start a container."""
+
+
+# docker-py gives up on a request after 60 seconds by default. Waiting for a hook command or for a container to stop
+# can take longer than that, and our own timeouts decide when to stop waiting.
+REQUEST_TIMEOUT = 24 * 3600
+
+
 class DockerSource:
     def __init__(self, env: Mapping[str, str] | None = None) -> None:
         try:
-            self._client = docker.from_env(environment=dict(env) if env is not None else None, version="auto")
+            self._client = docker.from_env(
+                environment=dict(env) if env is not None else None, version="auto", timeout=REQUEST_TIMEOUT
+            )
         except DockerException as error:
             raise DockerUnavailableError(_explain(error)) from error
 
@@ -104,7 +116,7 @@ class DockerSource:
                 output = bytes(raw).decode(errors="replace")
                 code = self._client.api.exec_inspect(exec_id).get("ExitCode")
                 results.put(CommandResult(code if isinstance(code, int) else None, truncate(output)))
-            except DockerException as error:
+            except Exception as error:
                 results.put(CommandResult(None, error=_explain(error)))
 
         threading.Thread(target=work, daemon=True).start()
@@ -112,6 +124,19 @@ class DockerSource:
             return results.get(timeout=timeout.total_seconds())
         except queue.Empty:
             return CommandResult(None, timed_out=True)
+
+    def stop(self, container: str) -> None:
+        """Stop a container, waiting as long as its own stop timeout says before it is killed."""
+        try:
+            self._client.api.stop(container)
+        except Exception as error:
+            raise ContainerActionError(f"can't stop {container}: {_explain(error)}") from error
+
+    def start(self, container: str) -> None:
+        try:
+            self._client.api.start(container)
+        except Exception as error:
+            raise ContainerActionError(f"can't start {container}: {_explain(error)}") from error
 
     def watch(self, on_change: Callable[[], None], stop: threading.Event) -> None:
         """Call `on_change` when containers are created, started, stopped or removed. Reconnects when the stream drops.

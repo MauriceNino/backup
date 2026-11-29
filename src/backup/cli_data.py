@@ -1,0 +1,481 @@
+"""The commands that read and restore backups: snapshots, files, diff, restore and restic."""
+
+import argparse
+import posixpath
+import shlex
+import sys
+import threading
+import time
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime
+from typing import Any, cast
+
+from backup.config.model import GlobalConfig
+from backup.discovery import Discovery, try_discover
+from backup.docker.client import ContainerActionError
+from backup.jobs import Job
+from backup.restic import Repository, ResticError, run_raw
+from backup.restore import (
+    KEPT_PREFIX,
+    RestoreError,
+    RestorePlan,
+    describe_plan,
+    existing,
+    not_writable,
+    plan_restore,
+    restore_in_place,
+    restore_to_directory,
+)
+from backup.snapshots import SnapshotError, SnapshotInfo, resolve_snapshot
+
+DEFAULT_RESTORE_DIRECTORY = "/restore"
+
+
+class CommandFailedError(Exception):
+    """Ends the command with this message on stderr and exit code 1."""
+
+
+def _out(text: str) -> None:
+    sys.stdout.write(text)
+
+
+def _err(text: str) -> None:
+    sys.stderr.write(text)
+
+
+def human_size(size: int | None) -> str:
+    if size is None:
+        return "-"
+    value = float(size)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if value < 1024 or unit == "TiB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{size} B"
+
+
+def _when(moment: datetime) -> str:
+    return moment.astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+def default_locations(config: GlobalConfig) -> list[str]:
+    configured = config.defaults.get("locations")
+    if configured is not None:
+        return list(configured.value)
+    return list(config.locations) if len(config.locations) == 1 else []
+
+
+def job_locations(config: GlobalConfig, job: Job | None) -> list[str]:
+    """The locations a job backs up to, in order. For a job that isn't there any more, those of the defaults."""
+    if job is not None and job.settings is not None:
+        return [loc.name for loc in job.settings.locations]
+    return default_locations(config)
+
+
+def pick_location(config: GlobalConfig, job: Job | None, requested: str | None) -> str:
+    if requested is not None:
+        if requested not in config.locations:
+            raise CommandFailedError(
+                f"Unknown location {requested!r}. Locations: {', '.join(config.locations) or 'none'}"
+            )
+        return requested
+    names = job_locations(config, job)
+    if not names:
+        raise CommandFailedError(
+            f"Can't tell which location to read. Name it with --location ({', '.join(config.locations) or 'none'})"
+        )
+    return names[0]
+
+
+def _repository(config: GlobalConfig, name: str, cancel: threading.Event | None = None) -> Repository:
+    return Repository(name, config.locations[name].location, cancel)
+
+
+def _snapshots_of(repo: Repository, job_name: str) -> list[SnapshotInfo]:
+    try:
+        found = repo.snapshots(job_name)
+    except ResticError as error:
+        raise CommandFailedError(str(error)) from None
+    if not found:
+        raise CommandFailedError(f"There are no snapshots of {job_name} in {repo.name}")
+    return found
+
+
+def _choose(snapshots: Sequence[SnapshotInfo], spec: str, repo: Repository, job_name: str) -> SnapshotInfo:
+    try:
+        return resolve_snapshot(snapshots, spec, datetime.now().astimezone())
+    except SnapshotError as error:
+        raise CommandFailedError(f"{job_name} in {repo.name}: {error}") from None
+
+
+def cmd_snapshots(config: GlobalConfig, discovery: Discovery, job_name: str | None, location: str | None) -> int:
+    job = discovery.job(job_name) if job_name else None
+    if location is not None and location not in config.locations:
+        raise CommandFailedError(f"Unknown location {location!r}. Locations: {', '.join(config.locations) or 'none'}")
+    names = [location] if location else (job_locations(config, job) if job else list(config.locations))
+    names = [name for name in names if name in config.locations]
+    rows: list[tuple[datetime, tuple[str, ...]]] = []
+    failed = False
+    for name in names:
+        try:
+            for snapshot in _repository(config, name).snapshots(job_name):
+                rows.append(
+                    (
+                        snapshot.time,
+                        (
+                            snapshot.short_id,
+                            _when(snapshot.time),
+                            snapshot.job or "-",
+                            name,
+                            human_size(snapshot.size),
+                        ),
+                    )
+                )
+        except ResticError as error:
+            _err(f"{name}: {error}\n")
+            failed = True
+    if not rows and not failed:
+        _out(f"No snapshots{' of ' + job_name if job_name else ''}.\n")
+        return 0
+    from backup.render import table
+
+    _out("\n".join(table([("ID", "TIME", "JOB", "LOCATION", "SIZE"), *(r for _, r in sorted(rows))])) + "\n")
+    return 1 if failed else 0
+
+
+def _format_node(node: Mapping[str, object], shown: str) -> str:
+    permissions = str(node.get("permissions") or "-")
+    size = node.get("size")
+    mtime = node.get("mtime")
+    stamp = _when(datetime.fromisoformat(str(mtime))) if mtime else "-"
+    return f"{permissions:<11} {size if isinstance(size, int) else '':>10} {stamp}  {shown}"
+
+
+def cmd_files(
+    config: GlobalConfig, discovery: Discovery, job_name: str, spec: str, path: str | None, location: str | None
+) -> int:
+    name = pick_location(config, discovery.job(job_name), location)
+    repo = _repository(config, name)
+    snapshot = _choose(_snapshots_of(repo, job_name), spec, repo, job_name)
+    try:
+        plan = plan_restore(
+            snapshot,
+            [path] if path else [],
+            stamp="",
+            node_type=lambda folder: repo.node_type(snapshot.id, folder),
+            directory="",
+        )
+        _out(f"Snapshot {snapshot.short_id} of {job_name} ({_when(snapshot.time)}) in {name}\n")
+        for item in plan.items:
+            for part in item.parts:
+                for node in repo.ls(snapshot.id, item.folder, part):
+                    relative = str(node.get("path", "/"))
+                    _out(_format_node(node, posixpath.join(item.target_path, relative.lstrip("/"))) + "\n")
+    except (RestoreError, ResticError) as error:
+        raise CommandFailedError(str(error)) from None
+    return 0
+
+
+def _counts(raw: object) -> tuple[int, int | None]:
+    """`(files, bytes)` of the `added` or `removed` part of restic's statistics."""
+    if not isinstance(raw, dict):
+        return 0, None
+    items = cast("dict[str, Any]", raw)
+    files, size = items.get("files"), items.get("bytes")
+    return files if isinstance(files, int) else 0, size if isinstance(size, int) else None
+
+
+def cmd_diff(
+    config: GlobalConfig, discovery: Discovery, job_name: str, first: str, second: str, location: str | None
+) -> int:
+    name = pick_location(config, discovery.job(job_name), location)
+    repo = _repository(config, name)
+    snapshots = _snapshots_of(repo, job_name)
+    one, two = _choose(snapshots, first, repo, job_name), _choose(snapshots, second, repo, job_name)
+    mapping = sorted(
+        {local: target for s in (one, two) for target, local in s.sources}.items(), key=lambda p: -len(p[0])
+    )
+
+    def shown(path: str) -> str:
+        for local, target in mapping:
+            if path == local or path.startswith(local.rstrip("/") + "/"):
+                return target.rstrip("/") + path[len(local.rstrip("/")) :]
+        return path
+
+    _out(f"Comparing {one.short_id} ({_when(one.time)}) with {two.short_id} ({_when(two.time)}) of {job_name}\n")
+    try:
+        for message in repo.diff(one.id, two.id):
+            if message.get("message_type") == "change":
+                _out(f"{message.get('modifier', '?'):<2} {shown(str(message.get('path', '')))}\n")
+            elif message.get("message_type") == "statistics":
+                added, removed = _counts(message.get("added")), _counts(message.get("removed"))
+                _out(
+                    f"\n{message.get('changed_files', 0)} files changed, {added[0]} added ({human_size(added[1])}), "
+                    f"{removed[0]} removed ({human_size(removed[1])})\n"
+                )
+    except ResticError as error:
+        raise CommandFailedError(str(error)) from None
+    return 0
+
+
+def cmd_restic(config: GlobalConfig, location: str, args: Sequence[str]) -> int:
+    if location not in config.locations:
+        raise CommandFailedError(f"Unknown location {location!r}. Locations: {', '.join(config.locations) or 'none'}")
+    arguments = list(args[1:] if args and args[0] == "--" else args)
+    if not arguments:
+        raise CommandFailedError("Say what restic should do, for example: backup restic local -- snapshots")
+    try:
+        return run_raw(config.locations[location].location, arguments)
+    except ResticError as error:
+        raise CommandFailedError(str(error)) from None
+
+
+WRITABLE_MOUNTS = "/writable"
+
+
+def _rerun_command(plan: RestorePlan, args: "RestoreArguments") -> str:
+    """The command that does the same restore in a one-off container that mounts the data a second time, writable. The
+    mounts of the Compose file can't be changed with `-v` (`:ro` stays), so the data is mounted somewhere else as well,
+    and `--use-aliases` lets the socket proxy recognize the container."""
+    mounts: dict[str, str] = {}
+    for item in plan.items:
+        source = item.source
+        if source is not None and not source.writable:
+            local = source.local_mount
+            origin = local.name if local.kind == "volume" else local.source
+            mounts[local.destination] = f"{origin}:{WRITABLE_MOUNTS}/{posixpath.basename(local.destination)}:rw"
+    parts = ["docker", "compose", "run", "--rm", "--use-aliases"]
+    parts += [arg for mount in mounts.values() for arg in ("-v", mount)]
+    parts += ["backup", "restore", args.job, args.snapshot, "--in-place"]
+    if args.location:
+        parts += ["--location", args.location]
+    for path in args.paths:
+        parts += ["--path", path]
+    if args.no_keep:
+        parts.append("--no-keep")
+    return " ".join(shlex.quote(part) for part in parts)
+
+
+class RestoreArguments:
+    def __init__(
+        self,
+        job: str,
+        snapshot: str,
+        location: str | None,
+        paths: Sequence[str],
+        to: str | None,
+        in_place: bool,
+        yes: bool,
+        dry_run: bool,
+        no_keep: bool,
+    ) -> None:
+        self.job, self.snapshot, self.location, self.paths = job, snapshot, location, list(paths)
+        self.to, self.in_place, self.yes, self.dry_run, self.no_keep = to, in_place, yes, dry_run, no_keep
+
+
+def _confirm(question: str, yes: bool) -> None:
+    if yes:
+        return
+    if not sys.stdin.isatty():
+        raise CommandFailedError(
+            f"{question}\nThis needs a confirmation, and there is no terminal to ask on. Use --yes."
+        )
+    answer = input(f"{question}\nContinue? [y/N] ")
+    if answer.strip().lower() not in ("y", "yes"):
+        raise CommandFailedError("Cancelled, nothing was changed.")
+
+
+def cmd_restore(config: GlobalConfig, discovery: Discovery, args: RestoreArguments, cancel: threading.Event) -> int:
+    if args.in_place and args.to:
+        raise CommandFailedError("Use either --to or --in-place, not both.")
+    job = discovery.job(args.job)
+    name = pick_location(config, job, args.location)
+    repo = _repository(config, name, cancel)
+    snapshot = _choose(_snapshots_of(repo, args.job), args.snapshot, repo, args.job)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+
+    def node_type(folder: str) -> str | None:
+        return repo.node_type(snapshot.id, folder)
+
+    current = None
+    target_name: str | None = None
+    if args.in_place:
+        if job is None or job.target is None or job.mounts is None or job.settings is None or job.problems:
+            reason = "; ".join(job.problems) if job and job.problems else None
+            where = discovery.error or reason or f"there is no job {args.job} on this host"
+            raise CommandFailedError(f"Can't restore in place: {where}. Restore into a directory with --to instead.")
+        current = {source.target_path: source for source in job.mounts.sources}
+        target_name = job.target.name
+    directory = None if args.in_place else (args.to or DEFAULT_RESTORE_DIRECTORY)
+    try:
+        plan = plan_restore(
+            snapshot,
+            args.paths,
+            stamp=stamp,
+            node_type=node_type,
+            directory=directory,
+            current=current,
+            keep=not args.no_keep,
+        )
+    except (RestoreError, ResticError) as error:
+        raise CommandFailedError(str(error)) from None
+
+    stop = bool(args.in_place and job and job.target and job.target.running)
+    for line in describe_plan(plan, target_name, name, stop):
+        _out(line + "\n")
+    if args.dry_run:
+        _out("Dry run, nothing was changed.\n")
+        return 0
+
+    if args.in_place:
+        blocked = not_writable(plan)
+        if blocked:
+            mounts = ", ".join(sorted({s.local_mount.destination for s in blocked}))
+            raise CommandFailedError(
+                f"The backup container mounts {mounts} read-only, so it can't restore into it. "
+                "Run the restore in a one-off container where the mounts are writable:\n\n"
+                f"  {_rerun_command(plan, args)}"
+            )
+        what = "DELETED, not kept" if args.no_keep else "moved aside"
+        _confirm(
+            f"This replaces the current data of {target_name} with the snapshot; what is there now is {what}.", args.yes
+        )
+    else:
+        assert directory is not None
+        overwritten = existing(plan)
+        if overwritten:
+            _confirm("These exist and files in them are overwritten:\n  " + "\n  ".join(overwritten), args.yes)
+
+    started = time.monotonic()
+    last = [0.0]
+
+    def progress(fraction: float) -> None:
+        if time.monotonic() - last[0] >= 10:
+            last[0] = time.monotonic()
+            _err(f"  {fraction * 100:.0f}%\n")
+
+    def restore(snapshot_id: str, folder: str, target: str, includes: Sequence[str]) -> int:
+        return repo.restore(snapshot_id, folder, target, includes, progress)
+
+    return _perform(discovery, plan, args, target_name, stop, restore, started)
+
+
+def _perform(
+    discovery: Discovery,
+    plan: RestorePlan,
+    args: RestoreArguments,
+    container: str | None,
+    stop: bool,
+    restore: Callable[[str, str, str, Sequence[str]], int],
+    started: float,
+) -> int:
+    stopped = False
+    touched = False
+    try:
+        if not plan.in_place:
+            files = restore_to_directory(plan, restore)
+        else:
+            if stop:
+                assert discovery.source is not None
+                assert container is not None
+                _out(f"Stopping {container}\n")
+                discovery.source.stop(container)
+                stopped = True
+            touched = True
+            files = restore_in_place(plan, restore)
+            if stopped:
+                assert discovery.source is not None
+                assert container is not None
+                _out(f"Starting {container}\n")
+                discovery.source.start(container)
+                stopped = False
+    except (ResticError, RestoreError, ContainerActionError, OSError) as error:
+        message = f"The restore failed: {error}"
+        if plan.in_place:
+            if not touched:
+                message += "\nNothing was changed."
+            else:
+                message += (
+                    "\nThe data is only swapped once the restore worked, so it should be as it was. "
+                    f"If something looks wrong, look for files and folders called {KEPT_PREFIX}{plan.stamp}."
+                )
+            if stopped:
+                message += (
+                    f"\n{container} is stopped and was left that way. Start it again with: docker start {container}"
+                )
+        raise CommandFailedError(message) from None
+    _out(f"Restored {files} files and folders in {time.monotonic() - started:.0f}s.\n")
+    if plan.in_place and plan.keep:
+        marker = ".before-restore-" + plan.stamp
+        _out(f"What was there before is in the folders and files called {marker}. Remove them when done.\n")
+    return 0
+
+
+def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:  # pyright: ignore[reportPrivateUsage]
+    snapshots = commands.add_parser("snapshots", help="list the snapshots of a job, or of all jobs")
+    snapshots.add_argument("job", nargs="?", metavar="JOB")
+    snapshots.add_argument("--location", metavar="NAME", help="only this location")
+
+    files = commands.add_parser("files", help="browse the files of a snapshot, with the paths of the container")
+    files.add_argument("job", metavar="JOB")
+    files.add_argument("snapshot", nargs="?", default="latest", metavar="SNAPSHOT", help="an id, latest or a time")
+    files.add_argument("path", nargs="?", metavar="PATH", help="only this folder or file of the container")
+    files.add_argument("--location", metavar="NAME")
+
+    diff = commands.add_parser("diff", help="what changed between two snapshots of a job")
+    diff.add_argument("job", metavar="JOB")
+    diff.add_argument("first", metavar="SNAPSHOT1")
+    diff.add_argument("second", metavar="SNAPSHOT2")
+    diff.add_argument("--location", metavar="NAME")
+
+    restore = commands.add_parser("restore", help="restore the files of a snapshot")
+    restore.add_argument("job", metavar="JOB")
+    restore.add_argument("snapshot", nargs="?", default="latest", metavar="SNAPSHOT", help="an id, latest or a time")
+    restore.add_argument("--location", metavar="NAME", help="read from this location instead of the primary one")
+    restore.add_argument("--path", action="append", default=[], metavar="PATH", help="only this path of the container")
+    where = restore.add_mutually_exclusive_group()
+    where.add_argument("--to", metavar="DIR", help=f"restore into this directory (default {DEFAULT_RESTORE_DIRECTORY})")
+    where.add_argument("--in-place", action="store_true", help="replace the data of the container, which is stopped")
+    restore.add_argument("--yes", action="store_true", help="don't ask")
+    restore.add_argument("--dry-run", action="store_true", help="only say what would happen")
+    restore.add_argument(
+        "--no-keep", action="store_true", help="in place: delete the old data instead of moving it aside"
+    )
+
+    raw = commands.add_parser("restic", help="run restic with the credentials of a location")
+    raw.add_argument("location", metavar="LOCATION")
+    raw.add_argument("args", nargs=argparse.REMAINDER, metavar="-- ARGS")
+
+
+def run_data_command(
+    command: str, args: argparse.Namespace, config: GlobalConfig, env: Mapping[str, str], cancel: threading.Event
+) -> int:
+    discovery = Discovery(None, None) if command == "restic" else try_discover(config, env)
+    try:
+        match command:
+            case "restic":
+                return cmd_restic(config, args.location, args.args)
+            case "snapshots":
+                return cmd_snapshots(config, discovery, args.job, args.location)
+            case "files":
+                return cmd_files(config, discovery, args.job, args.snapshot, args.path, args.location)
+            case "diff":
+                return cmd_diff(config, discovery, args.job, args.first, args.second, args.location)
+            case _:
+                restore_args = RestoreArguments(
+                    args.job,
+                    args.snapshot,
+                    args.location,
+                    args.path,
+                    args.to,
+                    args.in_place,
+                    args.yes,
+                    args.dry_run,
+                    args.no_keep,
+                )
+                return cmd_restore(config, discovery, restore_args, cancel)
+    except CommandFailedError as error:
+        _err(f"{error}\n")
+        return 1
+    finally:
+        discovery.close()

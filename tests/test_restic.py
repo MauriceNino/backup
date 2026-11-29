@@ -17,6 +17,7 @@ from backup.restic import (
     source_env,
     translate_excludes,
 )
+from backup.snapshots import source_tag
 
 
 class TestTranslateExcludes:
@@ -269,3 +270,65 @@ class TestCopyWithRestic:
 
         with pytest.raises(ResticError, match="restic copy from primary failed"):
             secondary.copy_from(primary, "mine")
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("restic") is None, reason="restic isn't installed")
+class TestReadingWithRestic:
+    def test_snapshots_files_restore_diff_and_forget(self, tmp_path: Path) -> None:
+        (tmp_path / "pw").write_text("pw", encoding="utf-8")
+        repo = Repository("r", Location(repository=str(tmp_path / "repo"), password_file=str(tmp_path / "pw")))
+        root = tmp_path / "src" / "up"
+        (root / "sub").mkdir(parents=True)
+        (root / "a.txt").write_text("a", encoding="utf-8")
+        (root / "sub" / "b.txt").write_text("b", encoding="utf-8")
+        (tmp_path / "src" / "one.conf").write_text("conf", encoding="utf-8")
+        assert repo.snapshots() == []
+        repo.ensure()
+
+        def backup(job: str, tags: list[str]) -> str:
+            outcome = repo.backup_paths([str(root), str(tmp_path / "src" / "one.conf")], [], [job_tag(job), *tags])
+            assert outcome.snapshot_id
+            return outcome.snapshot_id
+
+        tag_a = source_tag(str(root), "/var/www/up")
+        first = backup("mine", [tag_a])
+        (root / "a.txt").write_text("changed", encoding="utf-8")
+        (root / "sub" / "b.txt").unlink()
+        second = backup("mine", [tag_a, source_tag(str(tmp_path / "src" / "one.conf"), "/etc/one.conf")])
+        backup("other", [])
+
+        mine = repo.snapshots("mine")
+        assert [s.id for s in mine] == [first, second]
+        assert mine[0].sources == (("/var/www/up", str(root)),)
+        assert mine[0].size is not None
+        assert {s.job for s in repo.snapshots()} == {"mine", "other"}
+
+        assert repo.node_type(first, str(root)) == "dir"
+        assert repo.node_type(first, str(tmp_path / "src" / "one.conf")) == "file"
+        assert repo.node_type(first, str(tmp_path / "nope")) is None
+        assert sorted(n["path"] for n in repo.ls(first, str(root))) == ["/a.txt", "/sub", "/sub/b.txt"]
+        assert [n["path"] for n in repo.ls(first, str(root), "/sub")] == ["/sub", "/sub/b.txt"]
+
+        out = tmp_path / "out"
+        assert repo.restore(first, str(root), str(out), ["/sub"]) == 2  # the folder and the file
+        assert (out / "sub" / "b.txt").read_text(encoding="utf-8") == "b"
+        assert not (out / "a.txt").exists()
+        assert repo.restore(first, str(tmp_path / "src"), str(tmp_path / "out2"), ["/one.conf"]) == 1
+
+        changes = [m for m in repo.diff(first, second) if m["message_type"] == "change"]
+        assert {(m["modifier"], m["path"]) for m in changes} >= {("M", f"{root}/a.txt"), ("-", f"{root}/sub/b.txt")}
+
+        # the tags differ between the two snapshots, retention still sees one group
+        repo.forget("mine", Retention(last=1))
+        assert [s.id for s in repo.snapshots("mine")] == [second]
+
+    def test_restoring_a_snapshot_that_does_not_exist(self, tmp_path: Path) -> None:
+        (tmp_path / "pw").write_text("pw", encoding="utf-8")
+        repo = Repository("r", Location(repository=str(tmp_path / "repo"), password_file=str(tmp_path / "pw")))
+        repo.ensure()
+
+        with pytest.raises(ResticError, match="restic restore failed"):
+            repo.restore("0" * 64, "/x", str(tmp_path / "o"))
+        with pytest.raises(ResticError):
+            list(repo.ls("0" * 64, "/x"))

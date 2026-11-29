@@ -26,6 +26,7 @@ from backup.hooks import Hook, HookContext, Phase, Result, parse_hooks, run_phas
 from backup.jobs import Job
 from backup.locks import LocationLocks
 from backup.restic import BackupOutcome, Repo, Repository, ResticError, job_tag, translate_excludes
+from backup.snapshots import source_tag
 from backup.state import PartState, StateStore
 
 log = logging.getLogger("backup")
@@ -298,6 +299,7 @@ class JobRunner:
         # other, so one that fails doesn't stop the others.
         if not pre_failed:
             paths = [source.local_path for source in job.mounts.sources]
+            tags = [job_tag(name), *(source_tag(s.local_path, s.target_path) for s in job.mounts.sources)]
             excludes = translate_excludes(settings.exclude.value if settings.exclude else (), paths)
             for location in plan.direct:
                 if self._cancel.is_set():
@@ -306,7 +308,7 @@ class JobRunner:
                 try:
                     repo = self._repo(location.name)
                     repo.ensure()
-                    saved = repo.backup_paths(paths, excludes, [job_tag(name)])
+                    saved = repo.backup_paths(paths, excludes, tags)
                 except ResticError as error:
                     progress.done(location, error="interrupted" if self._cancel.is_set() else str(error))
                     continue

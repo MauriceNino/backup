@@ -121,3 +121,22 @@ def test_empty_paths_need_no_mounts() -> None:
 def test_suggestions() -> None:
     assert suggest_mount(volume("x", "/x")) == "- x:/sources/x:ro"
     assert suggest_mount(bind("/srv/a/", "/x")) == "- /srv/a/:/sources/a:ro"
+
+
+def test_a_writable_mount_of_the_same_data_wins() -> None:
+    own = [volume("db", "/sources/db", ro=True), volume("db", "/writable/db")]
+
+    plan = plan_mounts([volume("db", "/data")], own, None)
+
+    assert plan.sources[0].local_path == "/writable/db"
+    assert plan.sources[0].writable
+
+
+def test_a_writable_bind_wins_among_equally_specific_ones_but_specific_beats_writable() -> None:
+    target = [bind("/srv/app/data", "/data")]
+
+    same = plan_mounts(target, [bind("/srv/app/data", "/sources/ro", ro=True), bind("/srv/app/data", "/w")], None)
+    parent = plan_mounts(target, [bind("/srv/app/data", "/sources/ro", ro=True), bind("/srv", "/all")], None)
+
+    assert same.sources[0].local_path == "/w"
+    assert parent.sources[0].local_path == "/sources/ro"

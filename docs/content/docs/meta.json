@@ -6,6 +6,7 @@
     "locations",
     "schedules",
     "hooks",
+    "restore",
     "---Reference---",
     "labels",
     "configuration",
