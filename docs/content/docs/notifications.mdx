@@ -1,0 +1,92 @@
+---
+title: Notifications and monitoring
+description: Get told when a backup fails, ping a monitoring service, and watch the container's health
+---
+
+Three things tell you how backups are going, and they work together: notifications when a run ends, pings that a
+monitoring service can watch for silence, and the health of the container itself.
+
+## Notifications
+
+Notifications are sent with [Apprise](https://github.com/caronc/apprise), which supports over a hundred services
+(Discord, Telegram, Slack, email, ntfy, Gotify, Matrix, Pushover and many more) with URLs of the same style,
+`service://...`. Each service's URL format is described in the Apprise documentation.
+
+```yaml title="backup.yml"
+notifications:
+  urls:
+    - discord://webhook-id/webhook-token
+    - ntfy://ntfy.sh/my-backups
+  on: [failure, warning]
+```
+
+| Key    | Meaning                                                                                               |
+| ------ | ----------------------------------------------------------------------------------------------------- |
+| `urls` | Where to send. The environment variable is `BACKUP_NOTIFICATIONS_URLS`, a comma-separated list.       |
+| `on`   | `failure`, `warning` and `success`, in any combination. Default `failure`. `BACKUP_NOTIFICATIONS_ON`. |
+
+A notification is sent for every run that ends with one of the results in `on`, and for a prune or check of a location
+that fails. It looks like this:
+
+```text
+[backup] shop-db: warning
+
+Result: warning
+Locations: local (ok), s3 (warning)
+Duration: 75s
+Added: 3.0 MiB
+Snapshot: abcdef12
+Error: s3: no route
+```
+
+A run is a `warning` when a snapshot is missing files that couldn't be read, when a location with `on_error: warn`
+failed, when a stopped container didn't become healthy, or when a `final` hook failed. Runs that you start with
+`backup run` send notifications too, `backup check` doesn't.
+
+<Callout type="warn">
+  The URLs contain tokens. Don't put them in a Compose file that you share: use the `_FILE` form of the variable with a
+  Docker secret (`BACKUP_NOTIFICATIONS_URLS_FILE`). `backup config` and the log never show them, not even when Apprise
+  can't make sense of one. The log says which one (by its position) isn't valid, and a service that can't be reached is
+  a warning in the log. A notification that fails never fails the backup.
+</Callout>
+
+Notifications about failures can also be sent from a [`final` hook](hooks), for example a `curl` of your own, for
+anything that Apprise doesn't cover.
+
+## Pings
+
+`backup.ping` is the base URL of a [healthchecks.io](https://healthchecks.io)-style check. The job pings it at the start
+of every run and when the run is over:
+
+| When                               | Request            | Body                         |
+| ---------------------------------- | ------------------ | ---------------------------- |
+| A run starts                       | `POST <url>/start` | -                            |
+| The run was a success or a warning | `POST <url>`       | The summary shown above.     |
+| The run failed                     | `POST <url>/fail`  | The summary, with the error. |
+
+```yaml
+labels:
+  backup.enable: 'true'
+  backup.ping: https://hc-ping.com/your-uuid
+```
+
+Like the other settings it can be set for all containers with `ping` in `defaults:` or `BACKUP_PING`, but then every job
+pings the same check, so a check per job is usually what you want. The monitoring service tells you when a ping
+**doesn't come**, which notifications can't: a host that is down, a container that was removed, or a scheduler that
+stopped.
+
+A run of only one location of a job (a [location's own schedule](schedules#per-location-schedules), or
+`backup run --location`) doesn't ping.
+
+**Uptime Kuma** push URLs work too. Use the URL that Kuma shows, with its query
+(`.../api/push/TOKEN?status=up&msg=OK&ping=`). A successful run requests it as it is, a failed one with `status=down`,
+and nothing is sent at the start, since Kuma has no such thing.
+
+The URL is a secret as well (its path is the token), and is hidden in `backup config` and in the log.
+
+## The health of the container
+
+The `HEALTHCHECK` of the image runs [`backup healthcheck`](cli#backup-healthcheck), which needs no Docker access. The
+container is unhealthy when the last run of a job, to one of its locations, or a prune or check failed, or when
+something is overdue. `docker compose ps` shows it, and tools that watch container health (Docker's own restart policies
+with autoheal, Uptime Kuma's Docker monitor and so on) can act on it.

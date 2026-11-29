@@ -12,6 +12,7 @@ from backup.config.resolve import JobLocation
 from backup.config.types import Retention
 from backup.jobs import Job, build_jobs
 from backup.locks import LocationLocks
+from backup.notify import PingKind, Reporter, Summary
 from backup.restic import BackupOutcome, Repo, ResticError
 from backup.run import JobRunner, make_plan
 from backup.state import StateStore
@@ -158,7 +159,9 @@ SetupFactory = Callable[..., Setup]
 
 @pytest.fixture
 def setup_for(make_config: ConfigFactory, tmp_path: Path, log: Log) -> SetupFactory:
-    def factory(labels: Mapping[str, str], cancel: threading.Event | None = None) -> Setup:
+    def factory(
+        labels: Mapping[str, str], cancel: threading.Event | None = None, reporter: Reporter | None = None
+    ) -> Setup:
         config = make_config(YAML)
         state = StateStore(tmp_path / "state")
         cancel = cancel or threading.Event()
@@ -178,6 +181,7 @@ def setup_for(make_config: ConfigFactory, tmp_path: Path, log: Log) -> SetupFact
             in_container=in_container,
             cancel=cancel,
             containers=FakeContainers(log),
+            reporter=reporter,
             repo_factory=lambda name, location: FakeRepo(log, name, location),
             environ={"DOCKER_HOST": "tcp://proxy:2375", "SECRET": "x"},
         )
@@ -805,3 +809,104 @@ class TestStopping:
 
         assert "stop shop-db-1" in log.events
         assert "start shop-db-1" in log.events
+
+
+class Recorder:
+    """Stands in for both the notifier and the pinger, and keeps what happened in order."""
+
+    def __init__(self) -> None:
+        self.events: list[str] = []
+        self.summaries: list[Summary] = []
+
+    def send(self, summary: Summary) -> bool:
+        self.events.append(f"notify {summary.result}")
+        self.summaries.append(summary)
+        return True
+
+    def ping(self, url: str, kind: PingKind, message: str = "") -> bool:
+        self.events.append(f"ping {kind} {url}")
+        return True
+
+
+class TestReporting:
+    def reporter(self, on: tuple[str, ...] = ("failure",)) -> tuple[Reporter, Recorder]:
+        recorder = Recorder()
+        return Reporter(recorder, on, recorder), recorder  # pyright: ignore[reportArgumentType]
+
+    def test_ping_around_the_run_and_notify_on_failure_only_by_default(self, setup_for: SetupFactory, log: Log) -> None:
+        reporter, recorder = self.reporter()
+        s = setup_for({"backup.locations": "local", "backup.ping": "https://hc.example/uuid"}, reporter=reporter)
+
+        s.run()
+        log.failing = {"backup:local"}
+        s.run()
+
+        assert recorder.events == [
+            "ping start https://hc.example/uuid",
+            "ping success https://hc.example/uuid",
+            "ping start https://hc.example/uuid",
+            "ping fail https://hc.example/uuid",
+            "notify failure",
+        ]
+        assert recorder.summaries[0].title == "[backup] shop-db: failure"
+        assert "Locations: local (failure)" in recorder.summaries[0].body
+
+    def test_warning_pings_success_and_notifies_when_asked(self, setup_for: SetupFactory, log: Log) -> None:
+        reporter, recorder = self.reporter(("failure", "warning", "success"))
+        s = setup_for({"backup.locations": "local", "backup.ping": "https://hc.example/u"}, reporter=reporter)
+        log.incomplete = {"local"}
+
+        s.run()
+
+        assert recorder.events == [
+            "ping start https://hc.example/u",
+            "ping success https://hc.example/u",
+            "notify warning",
+        ]
+
+    def test_a_run_of_one_location_does_not_ping(self, setup_for: SetupFactory) -> None:
+        reporter, recorder = self.reporter(("success",))
+        s = setup_for({"backup.locations": "local,latecopy", "backup.ping": "https://hc.example/u"}, reporter=reporter)
+
+        s.run(only="latecopy")
+
+        assert recorder.events == ["notify success"]
+
+    def test_the_default_ping_comes_from_the_defaults(
+        self, make_config: ConfigFactory, tmp_path: Path, log: Log
+    ) -> None:
+        recorder = Recorder()
+        config = make_config(YAML, env={"BACKUP_PING": "https://hc.example/default"})
+        runner = JobRunner(
+            config,
+            StateStore(tmp_path / "state"),
+            in_container=lambda *a, **k: CommandResult(0),  # pyright: ignore[reportUnknownLambdaType]
+            cancel=threading.Event(),
+            reporter=Reporter(None, (), recorder),  # pyright: ignore[reportArgumentType]
+            repo_factory=lambda name, location: FakeRepo(log, name, location),
+        )
+
+        runner.run(make_job(config, {"backup.locations": "local"}))
+
+        assert recorder.events[0] == "ping start https://hc.example/default"
+
+    def test_maintenance_failures_notify(self, setup_for: SetupFactory, log: Log) -> None:
+        reporter, recorder = self.reporter()
+        s = setup_for({}, reporter=reporter)
+        log.failing = {"check:local"}
+
+        s.runner.maintain("prune", "local")
+        s.runner.maintain("check", "local")
+
+        assert recorder.events == ["notify failure"]
+        assert recorder.summaries[0].title == "[backup] check of local: failure"
+
+    def test_a_job_with_problems_is_reported_too(self, setup_for: SetupFactory, make_config: ConfigFactory) -> None:
+        reporter, recorder = self.reporter()
+        s = setup_for({}, reporter=reporter)
+        target = Target("t", "x", {"backup.enable": "true", "backup.nope": "1"}, True, ())
+        [broken] = build_jobs(make_config(YAML), [target], OWN, None, lambda _: None)
+
+        s.runner.run(broken)
+
+        assert recorder.events == ["notify failure"]

@@ -10,10 +10,6 @@ YAML are two spellings of the same settings.
 A label that isn't in this table is an error, so a typo (`backup.schedul`) doesn't silently turn into a missing backup.
 The job is shown with the problem by `backup jobs`.
 
-<Callout type="warn">
-  `backup.ping` is read and validated, but only takes effect in the version that adds pings.
-</Callout>
-
 | Label                         | Meaning                                                                                                                         |
 | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
 | `backup.enable`               | `true` to opt in. Required. `false` is the same as no label.                                                                    |
@@ -35,7 +31,7 @@ The job is shown with the problem by `backup jobs`.
 | `backup.pre`                  | Commands run before the backup, one per line.                                                                                   |
 | `backup.post`                 | Commands run right after the snapshot is taken.                                                                                 |
 | `backup.final`                | Commands run at the very end, after all locations.                                                                              |
-| `backup.ping`                 | healthchecks.io-style base URL.                                                                                                 |
+| `backup.ping`                 | healthchecks.io-style base URL, see [Notifications and monitoring](notifications#pings).                                        |
 
 Lists (`backup.locations`, `backup.paths`, `backup.exclude`, `backup.stop.with`) are separated by commas or new lines.
 The names of locations are lowercase letters, digits, `_` and `-`. `_` and `-` are the same in key names, so

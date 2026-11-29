@@ -13,6 +13,7 @@ authors = [{ name = "MauriceNino" }]
 
 # Kept small on purpose, each one is added together with the feature that needs it
 dependencies = [
+    "apprise>=2.3.0",
     "croniter>=7.0.0",
     "docker>=7.2.0",
     "pydantic>=2.14.4",

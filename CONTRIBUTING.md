@@ -153,6 +153,8 @@ update one, change the version and both checksums (from `SHA256SUMS` on the rele
     first two), and the commands that list and restore.
   - `dump.py`, `containers.py`, `cli_helpers.py`: What a dump runs, stopping and starting containers with crash
     recovery, and the hidden `backup _exec` and `_sqlite` helpers that restic starts to stream a dump.
+  - `notify.py`: What is sent after a run (Apprise notifications, pings), with nothing in the core depending on Apprise
+    or HTTP.
   - `scheduler.py`, `locks.py`, `state.py`, `healthcheck.py`: When tasks are due, who may use a location right now (runs
     share it, prune and check need it alone), what is remembered between runs, and the health.
 - `tests/`: Test suite using `pytest`.

@@ -27,6 +27,7 @@ from backup.errors import ConfigError
 from backup.hooks import Hook, HookContext, Phase, Result, parse_hooks, run_phase
 from backup.jobs import Job
 from backup.locks import LocationLocks
+from backup.notify import Reporter, Summary, summarize_maintenance, summarize_run
 from backup.restic import BackupOutcome, Repo, Repository, ResticError, job_tag, translate_excludes
 from backup.snapshots import source_tag
 from backup.state import PartState, StateStore
@@ -181,6 +182,7 @@ class JobRunner:
         cancel: threading.Event,
         locks: LocationLocks | None = None,
         containers: ContainerControl | None = None,
+        reporter: Reporter | None = None,
         repo_factory: RepoFactory | None = None,
         environ: Mapping[str, str] | None = None,
     ) -> None:
@@ -190,6 +192,7 @@ class JobRunner:
         self._cancel = cancel
         self._locks = locks or LocationLocks()
         self._containers = containers
+        self._reporter = reporter
         self._stopped = StoppedStore(state.directory.parent)
         self._environ = dict(os.environ if environ is None else environ)
         self._repo_factory: RepoFactory = repo_factory or (lambda name, loc: Repository(name, loc, cancel))
@@ -205,6 +208,10 @@ class JobRunner:
         started = datetime.now().astimezone()
         begin = time.monotonic()
         settings = job.settings
+        # Monitoring is about the job, so a run of one location of it doesn't ping
+        ping = settings.ping.value if settings and settings.ping and only is None else None
+        if self._reporter is not None:
+            self._reporter.started(ping)
         if settings is None or job.problems:
             outcome = self._fail(job, started, f"the job has problems and doesn't run: {'; '.join(job.problems)}")
         elif settings.stop.value and self._containers is None:
@@ -219,7 +226,22 @@ class JobRunner:
             with self._locks.shared(used, self._cancel):
                 outcome = self._run(job, plan, started, partial=only is not None)
         self._record(job.name, outcome, time.monotonic() - begin)
+        if self._reporter is not None:
+            self._reporter.run_finished(ping, self._summary(outcome))
         return outcome
+
+    @staticmethod
+    def _summary(outcome: RunOutcome) -> Summary:
+        return summarize_run(
+            outcome.job,
+            outcome.result,
+            outcome.started,
+            outcome.finished,
+            locations=[(loc.name, loc.result, loc.error) for loc in outcome.locations],
+            data_added=outcome.data_added,
+            snapshot_id=outcome.snapshot_id,
+            errors=outcome.errors,
+        )
 
     @staticmethod
     def _fail(job: Job, started: datetime, *errors: str) -> RunOutcome:
@@ -498,6 +520,8 @@ class JobRunner:
             log.info("%s of %s finished", kind, location)
         if not skipped:
             self._record_maintenance(kind, location, result, error)
+            if self._reporter is not None:
+                self._reporter.maintenance_finished(summarize_maintenance(kind, location, result, error))
         return MaintenanceOutcome(kind, location, result, error)
 
     def _record_maintenance(self, kind: str, location: str, result: Result, error: str | None) -> None:

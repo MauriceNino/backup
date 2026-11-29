@@ -105,12 +105,12 @@ password in a repository URL like `rest:https://user:secret@host/`.
 
 ## Other settings
 
-| YAML key          | Environment variable                  | Meaning                                                                       |
-| ----------------- | ------------------------------------- | ----------------------------------------------------------------------------- |
-| `concurrency`     | `BACKUP_CONCURRENCY`                  | Jobs that run in parallel. Default `1`.                                       |
-| `include_stopped` | `BACKUP_INCLUDE_STOPPED`              | Also back up containers that aren't running. Default `false`.                 |
-| `notifications`   | `BACKUP_NOTIFICATIONS_URLS`, `..._ON` | Where to notify (`urls`) and on what (`on`: `failure`, `warning`, `success`). |
-| -                 | `BACKUP_CONFIG`                       | Path of the YAML file. Default `/config/backup.yml`.                          |
+| YAML key          | Environment variable                  | Meaning                                                                                                           |
+| ----------------- | ------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `concurrency`     | `BACKUP_CONCURRENCY`                  | Jobs that run in parallel. Default `1`.                                                                           |
+| `include_stopped` | `BACKUP_INCLUDE_STOPPED`              | Also back up containers that aren't running. Default `false`.                                                     |
+| `notifications`   | `BACKUP_NOTIFICATIONS_URLS`, `..._ON` | Where to notify (`urls`) and on what (`on`: `failure`, `warning`, `success`). See [Notifications](notifications). |
+| -                 | `BACKUP_CONFIG`                       | Path of the YAML file. Default `/config/backup.yml`.                                                              |
 
 An unknown `BACKUP_*` variable is reported as a warning by `backup config`.
 

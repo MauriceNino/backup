@@ -22,6 +22,7 @@ from backup.docker.client import DockerSource, DockerUnavailableError
 from backup.errors import ConfigProblems
 from backup.healthcheck import problems as health_problems
 from backup.jobs import Job
+from backup.notify import Reporter, make_reporter
 from backup.render import render_config, render_jobs
 from backup.run import JobRunner, RunOutcome
 from backup.scheduler import Scheduler, Task
@@ -114,6 +115,18 @@ def _describe(outcome: RunOutcome) -> str:
     return f"{outcome.job}: {outcome.result}{snapshot}{added}{error}"
 
 
+def _reporter(config: GlobalConfig) -> Reporter:
+    reporter, rejected = make_reporter(config.notification_urls.value, config.notify_on.value)
+    for position in rejected:
+        # Never the URL itself, it holds the token
+        log.error(
+            "%s: URL number %d isn't one Apprise understands, so it gets no notifications",
+            config.notification_urls.source,
+            position,
+        )
+    return reporter
+
+
 def cmd_serve(env: Mapping[str, str]) -> int:
     config = _load(env)
     if config is None:
@@ -137,7 +150,9 @@ def cmd_serve(env: Mapping[str, str]) -> int:
     state = StateStore(config.state_dir.value)
     # A run that was cut short (the container crashed, the host lost power) may have left containers stopped
     recover(source, StoppedStore(config.state_dir.value))
-    runner = JobRunner(config, state, in_container=source.exec, cancel=stop, containers=source)
+    runner = JobRunner(
+        config, state, in_container=source.exec, cancel=stop, containers=source, reporter=_reporter(config)
+    )
     executor = ThreadPoolExecutor(max_workers=config.concurrency.value, thread_name_prefix="task")
 
     def run_task(task: Task, job: Job | None) -> object:
@@ -208,7 +223,12 @@ def cmd_run(env: Mapping[str, str], names: Sequence[str], everything: bool, loca
     signal.signal(signal.SIGINT, interrupt)
     signal.signal(signal.SIGTERM, interrupt)
     runner = JobRunner(
-        config, StateStore(config.state_dir.value), in_container=source.exec, cancel=cancel, containers=source
+        config,
+        StateStore(config.state_dir.value),
+        in_container=source.exec,
+        cancel=cancel,
+        containers=source,
+        reporter=_reporter(config),
     )
     selected, mistakes = select_runs(jobs, names, everything, location)
     for mistake in mistakes:
