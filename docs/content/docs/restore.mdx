@@ -8,11 +8,6 @@ files back. All of them show and use the paths of the container that was backed 
 paths inside the backup container (`/sources/uploads/...`), and they all work through
 `docker compose exec backup backup ...`.
 
-<Callout type="warn">
-  Database dumps are not available yet, so there is no database restore. Restoring the files of a database container
-  that was backed up as files is possible, but only safe if the database was stopped while it was backed up.
-</Callout>
-
 ## Finding a snapshot
 
 ```bash
@@ -111,7 +106,7 @@ stopped and the message says so, since starting an app on half-restored data is 
 <Callout type="warn">
   In place needs the Docker API to stop and start the container, which the socket proxy has to allow (see [Docker socket
   proxy](socket-proxy#what-is-allowed)), and it needs the job to exist on this host. Only the container itself is
-  stopped: containers that depend on it keep running (`backup.stop.with` is not used yet).
+  stopped: containers that depend on it keep running (`backup.stop.with` is not used for restores).
 </Callout>
 
 ### When the mount is read-only
@@ -154,7 +149,13 @@ the same `--path`: the container is stopped for a moment, the file is swapped an
 
 ### A database
 
-Not available yet, see the note at the top.
+```bash
+docker compose exec backup backup restore shop-db --dry-run
+docker compose exec backup backup restore shop-db "yesterday 04:00"
+```
+
+The dump is loaded into the running database, see [Database dumps](dumps#restoring-a-dump). SQLite databases are
+restored as files.
 
 ### A container that no longer exists
 

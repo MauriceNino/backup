@@ -1,0 +1,43 @@
+---
+title: Stopping containers
+description: Stop a container during its backup, with the containers that depend on it
+---
+
+Some apps can't be backed up while they run, and have no way of pausing. `backup.stop` stops the container before the
+backup and starts it again afterwards, always:
+
+```yaml
+services:
+  files:
+    image: my-app
+    volumes:
+      - ./data/files:/data
+    labels:
+      backup.enable: 'true'
+      backup.stop: 'true'
+      backup.stop.with: worker
+```
+
+`backup.stop.with` lists other services of the **same Compose project** to stop with it, such as an app that writes to
+the same data. Containers that aren't running are left alone.
+
+The order is: `pre` hooks, then the services of `stop.with` in the order they are listed, then the container itself.
+Then the backup. Then the containers are started again in **reverse** order, and each is waited for until its health
+check says healthy (up to five minutes; one that doesn't get there is a `warning`, not a failure). `post` hooks run
+after that.
+
+Stopping uses the stop timeout of each container. If a container can't be stopped, the ones already stopped are started
+again and the run fails.
+
+## If the backup container dies
+
+Before anything is stopped, the names are written to the state volume (`/state/stopped`). If the backup container is
+killed or crashes meanwhile, the next start of `backup serve` starts them again and logs it. This is why `/state` should
+be a volume. A restore in place (`backup restore --in-place`) does the same, except that a failed restore leaves the
+container stopped on purpose.
+
+<Callout type="warn">
+  A stopped container can't run a dump, so `backup.stop` can't be combined with `backup.dump` or `backup.dump.command`
+  (SQLite dumps are fine, they don't run in the container). Stopping needs `POST` for `stop` and `start` in the [socket
+  proxy](socket-proxy#what-is-allowed).
+</Callout>

@@ -129,7 +129,4 @@ Every container that you want to back up needs its data mounted into the backup 
 [Reading the data](concepts#reading-the-data). To get files back, see [Listing and restoring](restore). Add
 [hooks](hooks) to containers that need to be quiet while they are backed up.
 
-<Callout type="warn">
-  Database dumps (`backup.dump: postgres`) are not available yet, and a job that uses them fails when it runs. Until
-  they are, such a job can only back up the database's files, which is not safe while the database is running.
-</Callout>
+Databases are backed up with a [dump](dumps), as the `db` service above, and restored with `backup restore`.

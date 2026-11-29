@@ -151,6 +151,8 @@ update one, change the version and both checksums (from `SHA256SUMS` on the rele
     commands. Commands in containers come in as a function, so these don't import the Docker module.
   - `snapshots.py`, `restore.py`, `cli_data.py`: Choosing a snapshot, planning and doing a restore (no Docker in the
     first two), and the commands that list and restore.
+  - `dump.py`, `containers.py`, `cli_helpers.py`: What a dump runs, stopping and starting containers with crash
+    recovery, and the hidden `backup _exec` and `_sqlite` helpers that restic starts to stream a dump.
   - `scheduler.py`, `locks.py`, `state.py`, `healthcheck.py`: When tasks are due, who may use a location right now (runs
     share it, prune and check need it alone), what is remembered between runs, and the health.
 - `tests/`: Test suite using `pytest`.

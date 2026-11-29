@@ -10,6 +10,7 @@ from urllib.parse import quote, unquote
 
 JOB_PREFIX = "job:"
 SOURCE_PREFIX = "src:"
+DUMP_PREFIX = "dump:"
 _SAFE = "/ _.-+@:~"
 
 
@@ -27,6 +28,11 @@ def source_tag(local_path: str, target_path: str) -> str:
     the snapshot has it), `target_path` where the container that was backed up saw it. This is what makes restores and
     `backup files` show familiar paths without the container being there."""
     return f"{SOURCE_PREFIX}{_encode(local_path)}={_encode(target_path)}"
+
+
+def dump_tag(kind: str) -> str:
+    """Marks a snapshot that holds a database dump (`mariadb`, `mysql`, `postgres`, `sqlite` or `command`)."""
+    return f"{DUMP_PREFIX}{kind}"
 
 
 def parse_source_tag(tag: str) -> tuple[str, str] | None:
@@ -55,6 +61,11 @@ class SnapshotInfo:
     @property
     def job(self) -> str | None:
         return next((tag[len(JOB_PREFIX) :] for tag in self.tags if tag.startswith(JOB_PREFIX)), None)
+
+    @property
+    def dump(self) -> str | None:
+        """What kind of dump the snapshot holds, None for a snapshot of files."""
+        return next((tag[len(DUMP_PREFIX) :] for tag in self.tags if tag.startswith(DUMP_PREFIX)), None)
 
     @property
     def sources(self) -> tuple[tuple[str, str], ...]:

@@ -46,6 +46,11 @@ def _build(
 ) -> Job:
     settings = resolve_job(config, layer, default_name, problems)
     plan: MountPlan | None = None
+    if settings is not None and settings.stop_with and target is not None and target.project is None:
+        problems.append(
+            f"{settings.stop_with.source}: backup.stop.with names services of a Compose project, "
+            f"and {target.name} isn't part of one"
+        )
     if settings is not None and target is not None:
         paths = settings.mount_paths
         if paths == ():

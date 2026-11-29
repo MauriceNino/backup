@@ -247,16 +247,28 @@ def _last_line(done: _Completed) -> str:
 
 
 def _problem(done: _Completed) -> str:
-    """What restic complained about, from its JSON errors or plain stderr."""
+    """What restic complained about: its JSON errors, and the plain lines, which for a backup of a command are what the
+    command itself printed (restic puts `subprocess <command>: ` in front of them)."""
     found: list[str] = []
-    for message in _messages(done.stdout):
+    plain: list[str] = []
+    for line in [*done.stdout, *done.stderr.splitlines()]:
+        messages = _messages([line])
+        if not messages:
+            if line.strip():
+                plain.append(line.strip())
+            continue
+        message = messages[0]
         kind = message.get("message_type")
         if kind == "exit_error":
             found.append(str(message.get("message", "")))
         elif kind == "error":
             error = message.get("error")
             found.append(str(cast("dict[str, Any]", error).get("message", "")) if isinstance(error, dict) else "")
-    text = "; ".join(m for m in found if m) or done.stderr.strip() or "no message"
+    # The command's own words first, they are what tells why it failed
+    command_lines = [re.sub(r"^subprocess \S+: ", "", line) for line in plain if line.startswith("subprocess ")]
+    others = [line for line in plain if not line.startswith("subprocess ")]
+    parts = [*command_lines[-5:], *dict.fromkeys(m for m in found if m)] or others[-5:]
+    text = "; ".join(parts) or "no message"
     return text if len(text) < 800 else text[:800] + "..."
 
 
@@ -269,6 +281,9 @@ class Repo(Protocol):
     def exists(self) -> bool: ...
     def ensure(self, copy_from: "Repo | None" = None) -> None: ...
     def backup_paths(self, paths: Sequence[str], excludes: Sequence[str], tags: Sequence[str]) -> BackupOutcome: ...
+    def backup_command(
+        self, argv: Sequence[str], filename: str, tags: Sequence[str], env: Mapping[str, str]
+    ) -> BackupOutcome: ...
     def copy_from(self, source: "Repo", job: str) -> None: ...
     def forget(self, job: str, retention: Retention) -> None: ...
     def prune(self) -> None: ...
@@ -327,6 +342,17 @@ class Repository:
         args += [f"--exclude={pattern}" for pattern in excludes]
         args += ["--", *paths]
         done = self._call(*args)
+        return self._outcome(done, "backup")
+
+    def backup_command(
+        self, argv: Sequence[str], filename: str, tags: Sequence[str], env: Mapping[str, str]
+    ) -> BackupOutcome:
+        """Back up the output of a command as a file called `filename`. If the command fails there is no snapshot."""
+        args = ["backup", "--json", "--host", HOST]
+        for tag in tags:
+            args += ["--tag", tag]
+        args += ["--stdin-from-command", "--stdin-filename", filename, "--", *argv]
+        done = self._call(*args, extra_env=env)
         return self._outcome(done, "backup")
 
     def _outcome(self, done: _Completed, what: str) -> BackupOutcome:
@@ -438,6 +464,41 @@ class Repository:
         summaries = [m for m in _messages(done.stdout) if m.get("message_type") == "summary"]
         restored = summaries[-1].get("files_restored") if summaries else None
         return restored if isinstance(restored, int) else 0
+
+
+def stream_file(location: Location, snapshot: str, path: str) -> Iterator[bytes]:
+    """The content of a file of a snapshot (`restic dump`), in chunks. Raises ResticError when restic fails, also
+    after some of it was read."""
+    try:
+        process = subprocess.Popen(  # noqa: S603
+            ["restic", "dump", snapshot, path],  # noqa: S607
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            env=restic_env(location),
+        )
+    except OSError as error:
+        raise ResticError(f"can't run restic: {error.strerror}") from None
+    assert process.stdout is not None
+    assert process.stderr is not None
+    errors: list[bytes] = []
+    stderr = process.stderr
+    drain = threading.Thread(target=lambda: errors.append(stderr.read()), daemon=True)
+    drain.start()
+    finished = False
+    try:
+        while chunk := process.stdout.read(1 << 16):
+            yield chunk
+        finished = True
+    finally:
+        if not finished:
+            process.send_signal(signal.SIGINT)
+        process.stdout.close()
+        code = process.wait()
+        drain.join()
+    if code != 0:
+        text = b"".join(errors).decode(errors="replace").strip() or f"exit code {code}"
+        raise ResticError(f"restic dump failed: {text[:800]}")
 
 
 def run_raw(location: Location, args: Sequence[str]) -> int:

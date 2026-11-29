@@ -264,3 +264,15 @@ locations:
         settings, problems = resolve(make_config(yaml), {})
 
         assert settings is not None, problems
+
+
+class TestStopAndDump:
+    def test_a_dump_needs_the_container_running(self, make_config: ConfigFactory) -> None:
+        for dump in ({"backup.dump": "postgres"}, {"backup.dump.command": "x"}):
+            _, problems = resolve(make_config(), {**dump, "backup.stop": "true"})
+            assert "a dump is made by running a command in the container" in problems
+
+    def test_sqlite_reads_files_so_stopping_is_fine(self, make_config: ConfigFactory) -> None:
+        settings, problems = resolve(make_config(), {"backup.dump": "sqlite:/data/a.db", "backup.stop": "true"})
+
+        assert settings is not None, problems

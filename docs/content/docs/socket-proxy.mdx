@@ -61,8 +61,8 @@ changed. The `-allowfrom` flag is the name of the backup container's Compose ser
   Allowing exec means the backup container can run any command in any container that it can name. The pattern above
   doesn't limit which containers. To limit it, put the container names into the regular expression, for example
   `containers/(shop-db-1|shop-web-1)/exec`, which also keeps hooks away from every other container on the host. Exec is
-  the one capability that is more than read-only, which is why the rest of the allowlist stays as small as it is.
-  Stopping containers (`backup.stop`), once it is available, adds `POST /containers/{id}/stop` and `/start`.
+  the one capability that is more than read-only, which is why the rest of the allowlist stays as small as it is. `stop`
+  and `start` are used by `backup.stop` and by restoring in place.
 </Callout>
 
 ## Why not tecnativa/docker-socket-proxy

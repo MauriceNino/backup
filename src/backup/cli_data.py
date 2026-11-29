@@ -7,14 +7,16 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, cast
 
 from backup.config.model import GlobalConfig
+from backup.containers import StopError, StopGroup, StoppedStore, start_containers, stop_containers
 from backup.discovery import Discovery, try_discover
 from backup.docker.client import ContainerActionError
+from backup.dump import restore_shell
 from backup.jobs import Job
-from backup.restic import Repository, ResticError, run_raw
+from backup.restic import Repository, ResticError, run_raw, stream_file
 from backup.restore import (
     KEPT_PREFIX,
     RestoreError,
@@ -292,6 +294,8 @@ def cmd_restore(config: GlobalConfig, discovery: Discovery, args: RestoreArgumen
     name = pick_location(config, job, args.location)
     repo = _repository(config, name, cancel)
     snapshot = _choose(_snapshots_of(repo, args.job), args.snapshot, repo, args.job)
+    if snapshot.dump in SQL_KINDS and args.to is None:
+        return _restore_dump(config, discovery, args, snapshot, name, job)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
 
     def node_type(folder: str) -> str | None:
@@ -316,6 +320,7 @@ def cmd_restore(config: GlobalConfig, discovery: Discovery, args: RestoreArgumen
             directory=directory,
             current=current,
             keep=not args.no_keep,
+            database=snapshot.dump == "sqlite",
         )
     except (RestoreError, ResticError) as error:
         raise CommandFailedError(str(error)) from None
@@ -357,7 +362,7 @@ def cmd_restore(config: GlobalConfig, discovery: Discovery, args: RestoreArgumen
     def restore(snapshot_id: str, folder: str, target: str, includes: Sequence[str]) -> int:
         return repo.restore(snapshot_id, folder, target, includes, progress)
 
-    return _perform(discovery, plan, args, target_name, stop, restore, started)
+    return _perform(discovery, plan, args, target_name, stop, restore, started, StoppedStore(config.state_dir.value))
 
 
 def _perform(
@@ -368,8 +373,10 @@ def _perform(
     stop: bool,
     restore: Callable[[str, str, str, Sequence[str]], int],
     started: float,
+    store: StoppedStore,
 ) -> int:
-    stopped = False
+    group: StopGroup | None = None
+    key = f"restore-{args.job}"
     touched = False
     try:
         if not plan.in_place:
@@ -379,17 +386,17 @@ def _perform(
                 assert discovery.source is not None
                 assert container is not None
                 _out(f"Stopping {container}\n")
-                discovery.source.stop(container)
-                stopped = True
+                group = stop_containers(discovery.source, store, key, [container])
             touched = True
             files = restore_in_place(plan, restore)
-            if stopped:
+            if group is not None:
                 assert discovery.source is not None
-                assert container is not None
                 _out(f"Starting {container}\n")
-                discovery.source.start(container)
-                stopped = False
-    except (ResticError, RestoreError, ContainerActionError, OSError) as error:
+                report = start_containers(discovery.source, store, group)
+                for problem in (*report.errors, *report.warnings):
+                    _err(f"{problem}\n")
+                group = None
+    except (ResticError, RestoreError, ContainerActionError, StopError, OSError) as error:
         message = f"The restore failed: {error}"
         if plan.in_place:
             if not touched:
@@ -399,7 +406,9 @@ def _perform(
                     "\nThe data is only swapped once the restore worked, so it should be as it was. "
                     f"If something looks wrong, look for files and folders called {KEPT_PREFIX}{plan.stamp}."
                 )
-            if stopped:
+            if group is not None and group.names:
+                # Left stopped on purpose, so the record mustn't start it again after a restart
+                store.clear(key)
                 message += (
                     f"\n{container} is stopped and was left that way. Start it again with: docker start {container}"
                 )
@@ -408,6 +417,64 @@ def _perform(
     if plan.in_place and plan.keep:
         marker = ".before-restore-" + plan.stamp
         _out(f"What was there before is in the folders and files called {marker}. Remove them when done.\n")
+    return 0
+
+
+SQL_KINDS = ("mariadb", "mysql", "postgres", "command")
+
+
+def _restore_dump(
+    config: GlobalConfig,
+    discovery: Discovery,
+    args: "RestoreArguments",
+    snapshot: SnapshotInfo,
+    location: str,
+    job: Job | None,
+) -> int:
+    """Feed a dump into the database it came from: the restore command runs in the container and reads the dump."""
+    kind = snapshot.dump or ""
+    if args.paths:
+        raise CommandFailedError("--path doesn't apply to a database dump, which is restored as a whole.")
+    if args.in_place:
+        raise CommandFailedError(
+            "A database dump is restored into the running database, so leave out --in-place. "
+            "--to DIR writes the dump file to a directory instead."
+        )
+    if job is None or job.target is None:
+        reason = discovery.error or f"there is no job {args.job} on this host"
+        raise CommandFailedError(
+            f"Can't restore into the database: {reason}. --to DIR writes the dump file to a directory instead."
+        )
+    custom = job.settings.dump_restore.value if job.settings and job.settings.dump_restore else None
+    command = restore_shell(kind, custom)
+    if command is None:
+        raise CommandFailedError(
+            "This dump was made by a custom command, and there is no backup.dump.restore to restore it with. "
+            "Set it on the container, or use --to DIR to get the dump file."
+        )
+    if not job.target.running:
+        raise CommandFailedError(f"{job.target.name} isn't running, so the dump can't be restored into it.")
+    assert discovery.source is not None
+    when = snapshot.time.astimezone().strftime("%Y-%m-%d %H:%M")
+    _out(f"Restoring the {kind} dump of snapshot {snapshot.short_id} of {args.job} ({when}) from {location}:\n")
+    _out(f"  {snapshot.paths[0]}  ->  the restore command in {job.target.name}\n")
+    if args.dry_run:
+        _out("Dry run, nothing was changed.\n")
+        return 0
+    _confirm(
+        f"This feeds the dump into the running database of {job.target.name}. Databases and tables in the dump are "
+        "overwritten, anything else stays.",
+        args.yes,
+    )
+    started = time.monotonic()
+    chunks = stream_file(config.locations[location].location, snapshot.id, snapshot.paths[0])
+    result = discovery.source.exec_stdin(job.target.name, ["sh", "-c", command], chunks, user=None)
+    output = result.output.strip()
+    if output:
+        _out("Output of the restore command:\n" + "\n".join(f"  {line}" for line in output.splitlines()[-20:]) + "\n")
+    if not result.ok:
+        raise CommandFailedError(f"The restore failed: {result.describe(timedelta(0))}")
+    _out(f"Restored the dump in {time.monotonic() - started:.0f}s.\n")
     return 0
 
 

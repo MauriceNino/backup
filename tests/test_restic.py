@@ -15,9 +15,10 @@ from backup.restic import (
     job_tag,
     restic_env,
     source_env,
+    stream_file,
     translate_excludes,
 )
-from backup.snapshots import source_tag
+from backup.snapshots import dump_tag, source_tag
 
 
 class TestTranslateExcludes:
@@ -332,3 +333,45 @@ class TestReadingWithRestic:
             repo.restore("0" * 64, "/x", str(tmp_path / "o"))
         with pytest.raises(ResticError):
             list(repo.ls("0" * 64, "/x"))
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("restic") is None, reason="restic isn't installed")
+class TestCommandBackups:
+    def repo(self, tmp_path: Path) -> Repository:
+        (tmp_path / "pw").write_text("pw", encoding="utf-8")
+        location = Location(repository=str(tmp_path / "repo"), password_file=str(tmp_path / "pw"))
+        repo = Repository("r", location, threading.Event())
+        repo.ensure()
+        return repo
+
+    def test_the_output_of_a_command_is_the_backup_and_comes_back_byte_for_byte(self, tmp_path: Path) -> None:
+        repo = self.repo(tmp_path)
+        script = "import sys; sys.stdout.buffer.write(bytes(range(256)) * 4000)"
+
+        outcome = repo.backup_command(
+            ["python3", "-c", script], "/job.sql", [job_tag("db"), dump_tag("postgres")], {"SOME": "thing"}
+        )
+
+        assert outcome.snapshot_id
+        [snapshot] = repo.snapshots("db")
+        assert snapshot.dump == "postgres"
+        assert snapshot.paths == ("/job.sql",)
+        data = b"".join(stream_file(repo.location, snapshot.id, "/job.sql"))
+        assert data == bytes(range(256)) * 4000
+
+    def test_a_failing_command_makes_no_snapshot_and_says_why(self, tmp_path: Path) -> None:
+        repo = self.repo(tmp_path)
+        script = "import sys; sys.stdout.write('partial'); sys.stderr.write('pg_dump: connection refused'); sys.exit(3)"
+
+        with pytest.raises(ResticError) as caught:
+            repo.backup_command(["python3", "-c", script], "/job.sql", [job_tag("db")], {})
+
+        assert repo.snapshots("db") == []
+        assert "exit status 3" in str(caught.value)
+
+    def test_streaming_a_file_that_is_not_there(self, tmp_path: Path) -> None:
+        repo = self.repo(tmp_path)
+
+        with pytest.raises(ResticError, match="restic dump failed"):
+            list(stream_file(repo.location, "0" * 64, "/nope"))

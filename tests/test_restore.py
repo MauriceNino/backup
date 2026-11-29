@@ -320,3 +320,53 @@ class TestInPlace:
 
         assert (uploads / "a.txt").read_text() == "new a"
         assert os.listdir(uploads).count(".restore-S") == 0
+
+
+class TestDatabaseFile:
+    SQLITE = SnapshotInfo(
+        "d" * 64,
+        SNAPSHOT.time,
+        ("job:vault", "dump:sqlite", source_tag("/db.sqlite3", "/data/db.sqlite3")),
+        ("/db.sqlite3",),
+        1,
+        "local",
+    )
+
+    def test_the_file_goes_back_where_the_database_was(self, tmp_path: Path) -> None:
+        plan = plan_restore(
+            self.SQLITE, [], stamp="s", node_type=lambda _f: "file", directory=str(tmp_path / "out"), database=True
+        )
+
+        [item] = plan.items
+        assert (item.target_path, item.folder, item.parts) == ("/data", "/", ("/db.sqlite3",))
+        assert item.destination == str(tmp_path / "out/data")
+
+    def test_in_place_the_write_ahead_log_of_the_old_database_goes_aside_too(self, tmp_path: Path) -> None:
+        live = tmp_path / "vw"
+        live.mkdir()
+        for name in ("db.sqlite3", "db.sqlite3-wal", "db.sqlite3-shm", "other.txt"):
+            (live / name).write_text(name, encoding="utf-8")
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        (repo / "db.sqlite3").write_text("restored", encoding="utf-8")
+        current = {
+            "/data/db.sqlite3": Source(
+                "/data/db.sqlite3",
+                str(live / "db.sqlite3"),
+                Mount("bind", "/sources/vw", "/srv/vw", None, False),
+                writable=True,
+            )
+        }
+        plan = plan_restore(self.SQLITE, [], stamp="S", node_type=lambda _f: "file", current=current, database=True)
+
+        restore_in_place(plan, FakeRestic(repo))
+
+        assert sorted(p.name for p in live.iterdir()) == [
+            "db.sqlite3",
+            "db.sqlite3-shm.before-restore-S",
+            "db.sqlite3-wal.before-restore-S",
+            "db.sqlite3.before-restore-S",
+            "other.txt",
+        ]
+        assert (live / "db.sqlite3").read_text() == "restored"
+        assert (live / "db.sqlite3.before-restore-S").read_text() == "db.sqlite3"

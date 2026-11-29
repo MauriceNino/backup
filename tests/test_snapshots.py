@@ -130,3 +130,8 @@ class TestResolve:
             resolve_snapshot(SNAPS, "whenever", NOW)
         with pytest.raises(SnapshotError, match="there are no snapshots"):
             resolve_snapshot([], "latest", NOW)
+
+
+def test_dump_kind_of_a_snapshot() -> None:
+    assert snap("a", NOW, ("job:a", "dump:postgres")).dump == "postgres"
+    assert snap("a", NOW, ("job:a",)).dump is None

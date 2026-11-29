@@ -5,6 +5,8 @@
     "concepts",
     "locations",
     "schedules",
+    "dumps",
+    "stopping",
     "hooks",
     "restore",
     "---Reference---",

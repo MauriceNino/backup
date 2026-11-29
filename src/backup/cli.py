@@ -11,11 +11,12 @@ from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
-from backup import get_version
+from backup import cli_helpers, get_version
 from backup.cli_data import add_parsers, run_data_command
 from backup.commands import CommandResult
 from backup.config.loader import load_global_config
 from backup.config.model import GlobalConfig
+from backup.containers import StoppedStore, recover
 from backup.discovery import discover_jobs
 from backup.docker.client import DockerSource, DockerUnavailableError
 from backup.errors import ConfigProblems
@@ -44,6 +45,7 @@ def build_parser() -> argparse.ArgumentParser:
     check.add_argument("--location", metavar="NAME", help="only check this location")
     commands.add_parser("healthcheck", help="exit 1 if a job failed or is overdue")
     add_parsers(commands)
+    cli_helpers.add_parsers(commands)
     return parser
 
 
@@ -133,7 +135,9 @@ def cmd_serve(env: Mapping[str, str]) -> int:
     signal.signal(signal.SIGTERM, shut_down)
     signal.signal(signal.SIGINT, shut_down)
     state = StateStore(config.state_dir.value)
-    runner = JobRunner(config, state, in_container=source.exec, cancel=stop)
+    # A run that was cut short (the container crashed, the host lost power) may have left containers stopped
+    recover(source, StoppedStore(config.state_dir.value))
+    runner = JobRunner(config, state, in_container=source.exec, cancel=stop, containers=source)
     executor = ThreadPoolExecutor(max_workers=config.concurrency.value, thread_name_prefix="task")
 
     def run_task(task: Task, job: Job | None) -> object:
@@ -203,7 +207,9 @@ def cmd_run(env: Mapping[str, str], names: Sequence[str], everything: bool, loca
 
     signal.signal(signal.SIGINT, interrupt)
     signal.signal(signal.SIGTERM, interrupt)
-    runner = JobRunner(config, StateStore(config.state_dir.value), in_container=source.exec, cancel=cancel)
+    runner = JobRunner(
+        config, StateStore(config.state_dir.value), in_container=source.exec, cancel=cancel, containers=source
+    )
     selected, mistakes = select_runs(jobs, names, everything, location)
     for mistake in mistakes:
         _err(mistake + "\n")
@@ -293,6 +299,10 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None
             return cmd_run(env, args.jobs, args.all, args.location)
         case "check":
             return cmd_check(env, args.location)
+        case "_exec":
+            return cli_helpers.run_exec(args.container, args.user, args.argv, env)
+        case "_sqlite":
+            return cli_helpers.run_sqlite(args.path)
         case "snapshots" | "files" | "diff" | "restore" | "restic":
             return cmd_data(args.command, args, env)
         case "healthcheck":

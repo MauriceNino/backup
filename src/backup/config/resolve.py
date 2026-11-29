@@ -184,6 +184,11 @@ def resolve_job(config: GlobalConfig, job: Layer, default_name: Value[str], prob
         problems.append(f"{other.source}: a dump replaces the file backup, remove it or the dump")
     if dump_restore and not (dump or dump_command):
         problems.append(f"{dump_restore.source}: only makes sense together with backup.dump or backup.dump.command")
+    if stop.value and (dump_command or (dump and not dump.value.startswith("sqlite:"))):
+        problems.append(
+            f"{stop.source}: a dump is made by running a command in the container, which has to be running. "
+            "Remove backup.stop (the dump is consistent without it), or back up the files instead"
+        )
     if stop_with and job.get("stop.with") and not stop.value:
         problems.append(f"{stop_with.source}: only used together with backup.stop=true")
 

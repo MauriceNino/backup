@@ -131,3 +131,18 @@ def test_yaml_job_for_a_labelled_container(make_config: ConfigFactory) -> None:
     _, yaml_job = jobs(config, [labelled], {"a": labelled})
 
     assert "already a job through its labels" in yaml_job.problems[0]
+
+
+def test_stop_with_needs_a_compose_project(make_config: ConfigFactory) -> None:
+    labels = {
+        "backup.enable": "true",
+        "backup.stop": "true",
+        "backup.stop.with": "app",
+        "backup.paths": "/var/www/uploads",
+    }
+
+    [alone] = jobs(make_config(), [target("plain", labels, (UPLOADS,))])
+    [composed] = jobs(make_config(), [target("shop-db-1", labels, (UPLOADS,), service="db")])
+
+    assert "names services of a Compose project, and plain isn't part of one" in alone.problems[0]
+    assert composed.ok, composed.problems

@@ -22,6 +22,7 @@ log = logging.getLogger("backup")
 _GLOB = re.compile(r"([*?\[\]\\])")
 KEPT_PREFIX = ".before-restore-"
 STAGING_PREFIX = ".restore-"
+DATABASE_COMPANIONS = ("-wal", "-shm", "-journal")
 
 
 class RestoreError(Exception):
@@ -47,6 +48,8 @@ class RestoreItem:
     destination: str
     # The mount of the backup container it is restored into, for in-place restores
     source: Source | None = None
+    # A SQLite database: the files next to it (the write-ahead log) belong to the old one and have to go
+    database: bool = False
 
     @property
     def whole(self) -> bool:
@@ -114,6 +117,7 @@ def plan_restore(
     directory: str | None = None,
     current: Mapping[str, Source] | None = None,
     keep: bool = True,
+    database: bool = False,
 ) -> RestorePlan:
     """With `directory`, restore into it. With `current` (the sources of the container as the backup container sees
     them now, by container path), restore in place."""
@@ -147,7 +151,7 @@ def plan_restore(
                     "Restore it into a directory with --to instead"
                 )
             destination = source.local_path if kind == "dir" else posixpath.dirname(source.local_path)
-        items.append(RestoreItem(target_folder, folder, tuple(parts), destination, source))
+        items.append(RestoreItem(target_folder, folder, tuple(parts), destination, source, database))
     return RestorePlan(snapshot, tuple(items), current is not None, stamp, keep)
 
 
@@ -236,6 +240,15 @@ def _swap_part(item: RestoreItem, part: str, staging: str, plan: RestorePlan) ->
             os.rename(live, f"{live}{KEPT_PREFIX}{plan.stamp}")
         else:
             _discard(live)
+    if item.database:
+        # The write-ahead log and the shared memory of the old database don't fit the restored file
+        for suffix in DATABASE_COMPANIONS:
+            companion = live + suffix
+            if os.path.lexists(companion):
+                if plan.keep:
+                    os.rename(companion, f"{companion}{KEPT_PREFIX}{plan.stamp}")
+                else:
+                    _discard(companion)
     os.makedirs(os.path.dirname(live), exist_ok=True)
     os.rename(new, live)
 

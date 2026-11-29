@@ -9,24 +9,33 @@ used, which is what the socket proxy allowlist in the docs permits:
 - `GET /containers/{id}/json`
 - `GET /events`
 - `POST /containers/{id}/exec`, `POST /exec/{id}/start` and `GET /exec/{id}/json`, to run hook commands
-- `POST /containers/{id}/stop` and `POST /containers/{id}/start`, to restore in place
+- `POST /containers/{id}/stop` and `POST /containers/{id}/start`, to stop containers during a backup or a restore
 """
 
+import contextlib
 import logging
 import os
 import queue
 import socket
+import struct
 import threading
-from collections.abc import Callable, Mapping, Sequence
+import time
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import timedelta
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, BinaryIO, cast
 
 import docker
 from docker.errors import DockerException, NotFound
 
 from backup.commands import CommandResult, truncate
-from backup.docker.convert import own_container_ids, target_from_inspect, target_from_summary
+from backup.docker.convert import (
+    COMPOSE_PROJECT,
+    COMPOSE_SERVICE,
+    own_container_ids,
+    target_from_inspect,
+    target_from_summary,
+)
 from backup.targets import Target
 
 LABEL_ENABLE = "backup.enable"
@@ -125,18 +134,113 @@ class DockerSource:
         except queue.Empty:
             return CommandResult(None, timed_out=True)
 
-    def stop(self, container: str) -> None:
+    def stop(self, name: str) -> None:
         """Stop a container, waiting as long as its own stop timeout says before it is killed."""
         try:
-            self._client.api.stop(container)
+            self._client.api.stop(name)
         except Exception as error:
-            raise ContainerActionError(f"can't stop {container}: {_explain(error)}") from error
+            raise ContainerActionError(_explain(error)) from error
 
-    def start(self, container: str) -> None:
+    def start(self, name: str) -> None:
         try:
-            self._client.api.start(container)
+            self._client.api.start(name)
         except Exception as error:
-            raise ContainerActionError(f"can't start {container}: {_explain(error)}") from error
+            raise ContainerActionError(_explain(error)) from error
+
+    def is_running(self, name: str) -> bool:
+        target = self.find(name)
+        return target is not None and target.running
+
+    def wait_healthy(self, name: str, timeout: float) -> bool:
+        """Until the container is running and, if it has a health check, healthy."""
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                state = cast("dict[str, Any]", self._client.api.inspect_container(name).get("State") or {})
+            except Exception:
+                state = {}
+            health = cast("dict[str, Any]", state.get("Health") or {})
+            if state.get("Running") and (not health or health.get("Status") == "healthy"):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(1.0)
+
+    def service(self, project: str, service: str) -> str | None:
+        """The container of a service of a Compose project, running or not."""
+        try:
+            found = cast(
+                "list[dict[str, Any]]",
+                self._client.api.containers(
+                    all=True,
+                    filters={"label": [f"{COMPOSE_PROJECT}={project}", f"{COMPOSE_SERVICE}={service}"]},
+                ),
+            )
+        except DockerException as error:
+            raise DockerUnavailableError(_explain(error)) from error
+        return target_from_summary(found[0]).name if found else None
+
+    def exec_stream(
+        self, container: str, argv: Sequence[str], *, user: str | None, out: BinaryIO, err: BinaryIO
+    ) -> int:
+        """Run a command in a container and copy its output to `out` and `err` as it comes. Returns its exit code."""
+        created = self._client.api.exec_create(
+            container, list(argv), user=user or "", stdout=True, stderr=True, stdin=False, tty=False
+        )
+        exec_id = str(created["Id"])
+        for stdout, stderr in self._client.api.exec_start(exec_id, stream=True, demux=True):
+            if stdout:
+                out.write(stdout)
+                out.flush()
+            if stderr:
+                err.write(stderr)
+                err.flush()
+        return self._exit_code(exec_id)
+
+    def _exit_code(self, exec_id: str) -> int:
+        # The code is there a moment after the output ended
+        for _ in range(50):
+            info = self._client.api.exec_inspect(exec_id)
+            code = info.get("ExitCode")
+            if not info.get("Running") and isinstance(code, int):
+                return code
+            time.sleep(0.1)
+        return 255
+
+    def exec_stdin(
+        self, container: str, argv: Sequence[str], chunks: Iterable[bytes], *, user: str | None
+    ) -> CommandResult:
+        """Run a command in a container with `chunks` as its input, and wait for it. The output is what it printed."""
+        created = self._client.api.exec_create(
+            container, list(argv), user=user or "", stdout=True, stderr=True, stdin=True, tty=False
+        )
+        exec_id = str(created["Id"])
+        stream: Any = self._client.api.exec_start(exec_id, socket=True)
+        raw = stream._sock  # the hijacked connection
+        problem: list[str] = []
+
+        def send() -> None:
+            try:
+                for chunk in chunks:
+                    raw.sendall(chunk)
+            except Exception as error:
+                problem.append(str(error))
+            finally:
+                with contextlib.suppress(OSError):
+                    raw.shutdown(socket.SHUT_WR)
+
+        sender = threading.Thread(target=send, daemon=True)
+        sender.start()
+        output = bytearray()
+        for _stream, payload in read_frames(raw):
+            output += payload
+            if len(output) > 4 * 65536:
+                del output[: len(output) - 4 * 65536]
+        sender.join()
+        raw.close()
+        if problem:
+            return CommandResult(None, truncate(output.decode(errors="replace")), error=problem[0])
+        return CommandResult(self._exit_code(exec_id), truncate(output.decode(errors="replace")))
 
     def watch(self, on_change: Callable[[], None], stop: threading.Event) -> None:
         """Call `on_change` when containers are created, started, stopped or removed. Reconnects when the stream drops.
@@ -159,6 +263,25 @@ class DockerSource:
 
     def close(self) -> None:
         self._client.close()
+
+
+def read_frames(sock: Any) -> Iterable[tuple[int, bytes]]:
+    """The frames of the output of an exec without a terminal: 8 bytes (stream, 3 zeros, size) and the data."""
+
+    def read(count: int) -> bytes:
+        data = b""
+        while len(data) < count:
+            chunk = sock.recv(count - len(data))
+            if not chunk:
+                return data
+            data += chunk
+        return data
+
+    while header := read(8):
+        if len(header) < 8:
+            return
+        stream, size = struct.unpack(">BxxxL", header)
+        yield stream, read(size)
 
 
 def _explain(error: Exception) -> str:

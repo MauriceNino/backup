@@ -21,6 +21,8 @@ from typing import Literal
 from backup.commands import CommandResult, ContainerExec, run_local
 from backup.config.model import GlobalConfig, Location
 from backup.config.resolve import JobLocation
+from backup.containers import ContainerControl, StopError, StopGroup, StoppedStore, start_containers, stop_containers
+from backup.dump import DumpPlan, plan_dump
 from backup.errors import ConfigError
 from backup.hooks import Hook, HookContext, Phase, Result, parse_hooks, run_phase
 from backup.jobs import Job
@@ -125,6 +127,7 @@ class _Progress:
         self.results: dict[str, LocationOutcome] = {}
         self.snapshots: dict[str, BackupOutcome] = {}
         self.hook_errors: list[str] = []
+        self.warnings: list[str] = []
 
     def done(self, location: JobLocation, *, error: str | None = None, warning: str | None = None) -> None:
         """Record how a location went. A failure counts as failure, or as a warning for a location that has
@@ -165,7 +168,7 @@ class _Progress:
                 errors.append(
                     outcome.error if outcome.name == self.plan.primary.name else f"{outcome.name}: {outcome.error}"
                 )
-        return errors + self.hook_errors
+        return errors + self.hook_errors + self.warnings
 
 
 class JobRunner:
@@ -177,6 +180,7 @@ class JobRunner:
         in_container: ContainerExec,
         cancel: threading.Event,
         locks: LocationLocks | None = None,
+        containers: ContainerControl | None = None,
         repo_factory: RepoFactory | None = None,
         environ: Mapping[str, str] | None = None,
     ) -> None:
@@ -185,8 +189,12 @@ class JobRunner:
         self._in_container = in_container
         self._cancel = cancel
         self._locks = locks or LocationLocks()
+        self._containers = containers
+        self._stopped = StoppedStore(state.directory.parent)
         self._environ = dict(os.environ if environ is None else environ)
         self._repo_factory: RepoFactory = repo_factory or (lambda name, loc: Repository(name, loc, cancel))
+        # What the helper that dumps needs to reach Docker, like the socket proxy
+        self._docker_env = {k: v for k, v in self._environ.items() if k.startswith("DOCKER_")}
 
     def _repo(self, name: str) -> Repo:
         return self._repo_factory(name, self._config.locations[name].location)
@@ -199,10 +207,8 @@ class JobRunner:
         settings = job.settings
         if settings is None or job.problems:
             outcome = self._fail(job, started, f"the job has problems and doesn't run: {'; '.join(job.problems)}")
-        elif settings.is_dump:
-            outcome = self._fail(job, started, "database dumps can't be run yet")
-        elif settings.stop.value:
-            outcome = self._fail(job, started, "backup.stop can't be run yet")
+        elif settings.stop.value and self._containers is None:
+            outcome = self._fail(job, started, "backup.stop needs Docker, which can't be reached")
         else:
             try:
                 plan = make_plan(settings.locations, only)
@@ -295,29 +301,29 @@ class JobRunner:
                 progress.hook_errors += failures
                 pre_failed = True
 
+        # 2. stop the container, and what depends on it
+        group: StopGroup | None = None
+        if not pre_failed and plan.hooks and settings.stop.value:
+            try:
+                group = stop_containers(self._need_containers(), self._stopped, name, self._names_to_stop(job))
+            except StopError as error:
+                progress.hook_errors.append(str(error))
+                log.error("[%s] %s", name, error)
+                pre_failed = True
+
         # 3. snapshots: the primary and the direct locations, inside the window of the hooks. They don't depend on each
         # other, so one that fails doesn't stop the others.
-        if not pre_failed:
-            paths = [source.local_path for source in job.mounts.sources]
-            tags = [job_tag(name), *(source_tag(s.local_path, s.target_path) for s in job.mounts.sources)]
-            excludes = translate_excludes(settings.exclude.value if settings.exclude else (), paths)
-            for location in plan.direct:
-                if self._cancel.is_set():
-                    progress.done(location, error="interrupted")
-                    continue
-                try:
-                    repo = self._repo(location.name)
-                    repo.ensure()
-                    saved = repo.backup_paths(paths, excludes, tags)
-                except ResticError as error:
-                    progress.done(location, error="interrupted" if self._cancel.is_set() else str(error))
-                    continue
-                progress.snapshots[location.name] = saved
-                if saved.warning:
-                    progress.done(location, warning=f"the snapshot is incomplete: {saved.warning}")
-                else:
-                    progress.done(location)
-                    log.info("[%s] snapshot %s saved to %s", name, (saved.snapshot_id or "?")[:8], location.name)
+        try:
+            if not pre_failed:
+                self._snapshots(job, plan, progress)
+        finally:
+            # 4. start what was stopped, whatever happened
+            if group is not None:
+                report = start_containers(self._need_containers(), self._stopped, group)
+                for problem in (*report.errors, *report.warnings):
+                    log.error("[%s] %s", name, problem)
+                progress.hook_errors += report.errors
+                progress.warnings += report.warnings
 
         # The result the post hooks see: everything up to here
         before_post: Result = "failure" if pre_failed else progress.result
@@ -360,6 +366,8 @@ class JobRunner:
                     progress.done(location, error=str(error))
 
         result: Result = "failure" if (pre_failed or progress.hook_errors) else progress.result
+        if result == "success" and progress.warnings:
+            result = "warning"
 
         # 8. final: sees the result of the whole run. A failing final command can't fail a backup that exists.
         if plan.hooks:
@@ -389,6 +397,76 @@ class JobRunner:
             tuple(progress.results.values()),
             partial,
         )
+
+    def _need_containers(self) -> ContainerControl:
+        assert self._containers is not None
+        return self._containers
+
+    def _names_to_stop(self, job: Job) -> list[str]:
+        """The containers to stop in the order to stop them: what depends on the container first, then the container."""
+        settings = job.settings
+        assert settings is not None
+        assert job.target is not None
+        names: list[str] = []
+        for service in settings.stop_with.value if settings.stop_with else ():
+            project = job.target.project
+            if project is None:
+                raise StopError(f"backup.stop.with needs a Compose project, {job.target.name} isn't part of one")
+            found = self._need_containers().service(project, service)
+            if found is None:
+                raise StopError(
+                    f"backup.stop.with: the service {service} of the Compose project {project} has no container"
+                )
+            names.append(found)
+        return [*names, job.target.name]
+
+    def _snapshots(self, job: Job, plan: RunPlan, progress: "_Progress") -> None:
+        settings = job.settings
+        assert settings is not None
+        assert job.mounts is not None
+        name = job.name
+        dump: DumpPlan | None = None
+        paths = [source.local_path for source in job.mounts.sources]
+        tags = [job_tag(name), *(source_tag(s.local_path, s.target_path) for s in job.mounts.sources)]
+        excludes = translate_excludes(settings.exclude.value if settings.exclude else (), paths)
+        if settings.is_dump:
+            try:
+                dump = plan_dump(
+                    name,
+                    job.target.name if job.target else None,
+                    settings.dump.value if settings.dump else None,
+                    settings.dump_command.value if settings.dump_command else None,
+                    paths[0] if paths else None,
+                )
+                if dump.kind != "sqlite" and not (job.target and job.target.running):
+                    raise ConfigError(
+                        f"container {job.target.name if job.target else '?'} isn't running, it can't be dumped"
+                    )
+            except ConfigError as error:
+                for location in plan.direct:
+                    progress.done(location, error=str(error))
+                return
+        for location in plan.direct:
+            if self._cancel.is_set():
+                progress.done(location, error="interrupted")
+                continue
+            try:
+                repo = self._repo(location.name)
+                repo.ensure()
+                if dump is not None:
+                    log.info("[%s] dumping (%s) to %s", name, dump.kind, location.name)
+                    saved = repo.backup_command(dump.argv, dump.filename, dump.tags, self._docker_env)
+                else:
+                    saved = repo.backup_paths(paths, excludes, tags)
+            except ResticError as error:
+                progress.done(location, error="interrupted" if self._cancel.is_set() else str(error))
+                continue
+            progress.snapshots[location.name] = saved
+            if saved.warning:
+                progress.done(location, warning=f"the snapshot is incomplete: {saved.warning}")
+            else:
+                progress.done(location)
+                log.info("[%s] snapshot %s saved to %s", name, (saved.snapshot_id or "?")[:8], location.name)
 
     # Maintenance
 

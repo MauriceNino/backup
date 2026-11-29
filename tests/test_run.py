@@ -1,7 +1,8 @@
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import timedelta
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 
@@ -45,6 +46,14 @@ class Log:
         self.missing: set[str] = set()
         self.envs: dict[str, Mapping[str, str]] = {}
         self.backups: dict[str, tuple[list[str], list[str], list[str]]] = {}
+        self.dumps: dict[str, tuple[list[str], str, list[str], dict[str, str]]] = {}
+        # What the fake Docker knows
+        self.running: set[str] = {"shop-db-1", "shop-app-1"}
+        self.services: dict[str, str] = {"app": "shop-app-1", "db": "shop-db-1"}
+        self.unhealthy: set[str] = set()
+        self.stop_fails: set[str] = set()
+        self.during_backup: list[object] = []
+        self.stopped_dir: Path | None = None
 
 
 class FakeRepo:
@@ -70,6 +79,17 @@ class FakeRepo:
         warning = "some files couldn't be read" if self.name in self.log.incomplete else None
         return BackupOutcome(f"snap-{self.name}", 1024, warning)
 
+    def backup_command(
+        self, argv: Sequence[str], filename: str, tags: Sequence[str], env: Mapping[str, str]
+    ) -> BackupOutcome:
+        self.log.events.append(f"dump {self.name} {filename}")
+        self.log.dumps[self.name] = (list(argv), filename, list(tags), dict(env))
+        self.log.during_backup.append(
+            sorted(p.name for p in self.log.stopped_dir.glob("*.json")) if self.log.stopped_dir else []
+        )
+        self._maybe_fail("backup")
+        return BackupOutcome(f"snap-{self.name}", 2048, None)
+
     def copy_from(self, source: Repo, job: str) -> None:
         self.log.events.append(f"copy {self.name} <- {source.name} {job}")
         self._maybe_fail("copy")
@@ -85,6 +105,32 @@ class FakeRepo:
     def check(self, read_data_subset: str | None = None) -> None:
         self.log.events.append(f"check {self.name} {read_data_subset}")
         self._maybe_fail("check")
+
+
+class FakeContainers:
+    def __init__(self, log: Log) -> None:
+        self.log = log
+
+    def stop(self, name: str) -> None:
+        self.log.events.append(f"stop {name}")
+        if name in self.log.stop_fails:
+            raise RuntimeError("no way")
+        self.log.running.discard(name)
+
+    def start(self, name: str) -> None:
+        self.log.events.append(f"start {name}")
+        self.log.running.add(name)
+
+    def is_running(self, name: str) -> bool:
+        return name in self.log.running
+
+    def wait_healthy(self, name: str, timeout: float) -> bool:
+        del timeout
+        return name not in self.log.unhealthy
+
+    def service(self, project: str, service: str) -> str | None:
+        assert project == "shop"
+        return self.log.services.get(service)
 
 
 def make_job(config: GlobalConfig, labels: Mapping[str, str]) -> Job:
@@ -107,8 +153,11 @@ class Setup:
         return self.runner.run(self.job, only=only)
 
 
+SetupFactory = Callable[..., Setup]
+
+
 @pytest.fixture
-def setup_for(make_config: ConfigFactory, tmp_path: Path, log: Log):  # noqa: ANN201
+def setup_for(make_config: ConfigFactory, tmp_path: Path, log: Log) -> SetupFactory:
     def factory(labels: Mapping[str, str], cancel: threading.Event | None = None) -> Setup:
         config = make_config(YAML)
         state = StateStore(tmp_path / "state")
@@ -128,9 +177,11 @@ def setup_for(make_config: ConfigFactory, tmp_path: Path, log: Log):  # noqa: AN
             state,
             in_container=in_container,
             cancel=cancel,
+            containers=FakeContainers(log),
             repo_factory=lambda name, location: FakeRepo(log, name, location),
-            environ={},
+            environ={"DOCKER_HOST": "tcp://proxy:2375", "SECRET": "x"},
         )
+        log.stopped_dir = tmp_path / "state" / "stopped"
         return Setup(runner, make_job(config, labels), state, cancel)
 
     return factory
@@ -143,7 +194,7 @@ def hook_lines(log: Log) -> list[str]:
 class TestSingleLocation:
     """The lifecycle with one location, as before locations were several."""
 
-    def test_the_lifecycle_in_order(self, setup_for, log: Log) -> None:  # noqa: ANN001
+    def test_the_lifecycle_in_order(self, setup_for: SetupFactory, log: Log) -> None:
         s = setup_for(
             {
                 "backup.pre": "p1\np2",
@@ -175,7 +226,7 @@ class TestSingleLocation:
         assert log.envs["f1"]["BACKUP_SNAPSHOT_ID"] == "snap-local"
         assert "BACKUP_RESULT" not in log.envs["p1"]
 
-    def test_failing_pre_aborts_but_post_and_final_still_run(self, setup_for, log: Log) -> None:  # noqa: ANN001
+    def test_failing_pre_aborts_but_post_and_final_still_run(self, setup_for: SetupFactory, log: Log) -> None:
         s = setup_for({"backup.locations": "local", "backup.pre": "p1\np2", "backup.post": "q1", "backup.final": "f1"})
         log.failing = {"p1"}
 
@@ -187,7 +238,7 @@ class TestSingleLocation:
         assert log.envs["q1"]["BACKUP_RESULT"] == "failure"
         assert "pre command" in log.envs["f1"]["BACKUP_ERROR"]
 
-    def test_backup_failure_runs_post_and_final_but_not_forget(self, setup_for, log: Log) -> None:  # noqa: ANN001
+    def test_backup_failure_runs_post_and_final_but_not_forget(self, setup_for: SetupFactory, log: Log) -> None:
         s = setup_for(
             {"backup.locations": "local", "backup.post": "q1", "backup.final": "[when=failure] f1\n[when=success] f2"}
         )
@@ -202,7 +253,7 @@ class TestSingleLocation:
         assert saved.last_error == "restic backup failed on local"
         assert saved.last_success is None
 
-    def test_post_when_sees_the_backup_but_final_sees_everything(self, setup_for, log: Log) -> None:  # noqa: ANN001
+    def test_post_when_sees_the_backup_but_final_sees_everything(self, setup_for: SetupFactory, log: Log) -> None:
         s = setup_for(
             {
                 "backup.locations": "local",
@@ -218,7 +269,9 @@ class TestSingleLocation:
         assert outcome.result == "failure"
         assert hook_lines(log) == ["exec on-success", "exec f-failure"]
 
-    def test_failing_post_command_fails_the_run_but_retention_still_applies(self, setup_for, log: Log) -> None:  # noqa: ANN001
+    def test_failing_post_command_fails_the_run_but_retention_still_applies(
+        self, setup_for: SetupFactory, log: Log
+    ) -> None:
         s = setup_for({"backup.locations": "local", "backup.post": "resume", "backup.final": "f"})
         log.failing = {"resume"}
 
@@ -229,7 +282,7 @@ class TestSingleLocation:
         assert log.envs["f"]["BACKUP_RESULT"] == "failure"
         assert s.state.get("shop-db").last_result == "failure"
 
-    def test_failing_final_command_only_warns(self, setup_for, log: Log) -> None:  # noqa: ANN001
+    def test_failing_final_command_only_warns(self, setup_for: SetupFactory, log: Log) -> None:
         s = setup_for({"backup.locations": "local", "backup.final": "notify"})
         log.failing = {"notify"}
 
@@ -238,7 +291,7 @@ class TestSingleLocation:
         assert outcome.result == "warning"
         assert s.state.get("shop-db").last_success is not None
 
-    def test_incomplete_snapshot_is_a_warning(self, setup_for, log: Log) -> None:  # noqa: ANN001
+    def test_incomplete_snapshot_is_a_warning(self, setup_for: SetupFactory, log: Log) -> None:
         s = setup_for({"backup.locations": "local", "backup.post": "[when=warning] w"})
         log.incomplete = {"local"}
 
@@ -249,7 +302,7 @@ class TestSingleLocation:
         assert "forget local daily=3" in log.events
         assert "incomplete" in (outcome.error or "")
 
-    def test_interrupted_run_still_runs_post_and_final(self, setup_for, log: Log) -> None:  # noqa: ANN001
+    def test_interrupted_run_still_runs_post_and_final(self, setup_for: SetupFactory, log: Log) -> None:
         s = setup_for({"backup.locations": "local", "backup.post": "resume", "backup.final": "f"})
         original = FakeRepo.backup_paths
 
@@ -268,7 +321,7 @@ class TestSingleLocation:
         assert outcome.error == "interrupted"
         assert log.events == ["ensure local", "backup local", "exec resume", "exec f"]
 
-    def test_cancelled_before_the_start_runs_nothing_but_the_end(self, setup_for, log: Log) -> None:  # noqa: ANN001
+    def test_cancelled_before_the_start_runs_nothing_but_the_end(self, setup_for: SetupFactory, log: Log) -> None:
         cancel = threading.Event()
         cancel.set()
         s = setup_for({"backup.locations": "local", "backup.pre": "p", "backup.post": "q"}, cancel)
@@ -278,16 +331,9 @@ class TestSingleLocation:
         assert outcome.result == "failure"
         assert log.events == ["exec q"]
 
-    def test_dump_and_stop_jobs_fail_clearly_for_now(self, setup_for, log: Log) -> None:  # noqa: ANN001
-        s = setup_for({"backup.locations": "local", "backup.stop": "true", "backup.pre": "p"})
-
-        outcome = s.run()
-
-        assert outcome.result == "failure"
-        assert "can't be run yet" in (outcome.error or "")
-        assert log.events == []
-
-    def test_a_job_with_problems_does_not_run(self, setup_for, log: Log, make_config: ConfigFactory) -> None:  # noqa: ANN001
+    def test_a_job_with_problems_does_not_run(
+        self, setup_for: SetupFactory, log: Log, make_config: ConfigFactory
+    ) -> None:
         s = setup_for({})
         target = Target("t", "x", {"backup.enable": "true", "backup.nope": "1"}, True, ())
         [broken] = build_jobs(make_config(YAML), [target], OWN, None, lambda _: None)
@@ -298,7 +344,7 @@ class TestSingleLocation:
         assert "has problems" in (outcome.error or "")
         assert log.events == []
 
-    def test_state_is_recorded(self, setup_for) -> None:  # noqa: ANN001
+    def test_state_is_recorded(self, setup_for: SetupFactory) -> None:
         s = setup_for({"backup.locations": "local"})
 
         s.run()
@@ -312,7 +358,7 @@ class TestSingleLocation:
 
 
 class TestSeveralLocations:
-    def test_snapshots_inside_the_window_copies_after_it(self, setup_for, log: Log) -> None:  # noqa: ANN001
+    def test_snapshots_inside_the_window_copies_after_it(self, setup_for: SetupFactory, log: Log) -> None:
         s = setup_for({"backup.pre": "p", "backup.post": "q", "backup.final": "f"})
 
         outcome = s.run()
@@ -338,7 +384,7 @@ class TestSeveralLocations:
             ("copy1", "success"),
         ]
 
-    def test_retention_is_per_location(self, setup_for, log: Log) -> None:  # noqa: ANN001
+    def test_retention_is_per_location(self, setup_for: SetupFactory, log: Log) -> None:
         s = setup_for({"backup.retention.local": "last=5", "backup.retention": "daily=1"})
 
         s.run()
@@ -348,7 +394,7 @@ class TestSeveralLocations:
         assert "forget copy1 daily=7" in log.events
         assert "forget direct1 daily=1" in log.events
 
-    def test_a_failed_copy_fails_the_run_by_default(self, setup_for, log: Log) -> None:  # noqa: ANN001
+    def test_a_failed_copy_fails_the_run_by_default(self, setup_for: SetupFactory, log: Log) -> None:
         s = setup_for({"backup.final": "[when=failure] on-failure"})
         log.failing = {"copy:copy1"}
 
@@ -361,7 +407,7 @@ class TestSeveralLocations:
         assert "forget local daily=3" in log.events
         assert "forget copy1 daily=7" not in log.events
 
-    def test_a_failed_location_with_on_error_warn_only_warns(self, setup_for, log: Log) -> None:  # noqa: ANN001
+    def test_a_failed_location_with_on_error_warn_only_warns(self, setup_for: SetupFactory, log: Log) -> None:
         s = setup_for(
             {"backup.locations": "local,direct1,copy2", "backup.final": "[when=failure] bad\n[when=warning] soft"}
         )
@@ -382,13 +428,13 @@ class TestSeveralLocations:
         assert state.locations["direct1"].last_success is None
         assert state.locations["local"].last_success is not None
 
-    def test_on_error_can_be_set_per_job(self, setup_for, log: Log) -> None:  # noqa: ANN001
+    def test_on_error_can_be_set_per_job(self, setup_for: SetupFactory, log: Log) -> None:
         s = setup_for({"backup.on-error.copy1": "warn"})
         log.failing = {"copy:copy1"}
 
         assert s.run().result == "warning"
 
-    def test_a_failed_direct_location_does_not_stop_the_others(self, setup_for, log: Log) -> None:  # noqa: ANN001
+    def test_a_failed_direct_location_does_not_stop_the_others(self, setup_for: SetupFactory, log: Log) -> None:
         s = setup_for({})
         log.failing = {"backup:local"}
 
@@ -400,20 +446,20 @@ class TestSeveralLocations:
         # without a snapshot of the primary there is nothing to copy
         assert not any(e.startswith("copy") for e in log.events)
 
-    def test_a_failing_primary_is_never_a_warning(self, setup_for, log: Log) -> None:  # noqa: ANN001
+    def test_a_failing_primary_is_never_a_warning(self, setup_for: SetupFactory, log: Log) -> None:
         s = setup_for({"backup.locations": "direct1,local", "backup.on-error.direct1": "warn"})
         log.failing = {"backup:direct1"}
 
         assert s.run().result == "failure"
 
-    def test_the_primary_decides_what_is_copied(self, setup_for, log: Log) -> None:  # noqa: ANN001
+    def test_the_primary_decides_what_is_copied(self, setup_for: SetupFactory, log: Log) -> None:
         s = setup_for({"backup.locations": "direct1,copy1", "backup.mode.copy1": "copy"})
 
         s.run()
 
         assert "copy copy1 <- direct1 shop-db" in log.events
 
-    def test_mode_can_be_changed_per_job(self, setup_for, log: Log) -> None:  # noqa: ANN001
+    def test_mode_can_be_changed_per_job(self, setup_for: SetupFactory, log: Log) -> None:
         s = setup_for({"backup.locations": "local,copy1", "backup.mode.copy1": "direct"})
 
         s.run()
@@ -421,14 +467,14 @@ class TestSeveralLocations:
         assert "backup copy1" in log.events
         assert not any(e.startswith("copy ") for e in log.events)
 
-    def test_locations_with_a_schedule_of_their_own_are_left_out(self, setup_for, log: Log) -> None:  # noqa: ANN001
+    def test_locations_with_a_schedule_of_their_own_are_left_out(self, setup_for: SetupFactory, log: Log) -> None:
         s = setup_for({"backup.locations": "local,late,latecopy"})
 
         s.run()
 
         assert log.events == ["ensure local", "backup local", "forget local daily=3"]
 
-    def test_copy_only_run(self, setup_for, log: Log) -> None:  # noqa: ANN001
+    def test_copy_only_run(self, setup_for: SetupFactory, log: Log) -> None:
         s = setup_for(
             {"backup.locations": "local,latecopy", "backup.pre": "p", "backup.post": "q", "backup.final": "f"}
         )
@@ -440,7 +486,7 @@ class TestSeveralLocations:
         assert log.events == ["ensure latecopy from local", "copy latecopy <- local shop-db", "forget latecopy daily=3"]
         assert outcome.partial
 
-    def test_direct_run_of_one_location_has_the_hooks(self, setup_for, log: Log) -> None:  # noqa: ANN001
+    def test_direct_run_of_one_location_has_the_hooks(self, setup_for: SetupFactory, log: Log) -> None:
         s = setup_for({"backup.locations": "local,late", "backup.pre": "p", "backup.post": "q", "backup.final": "f"})
 
         outcome = s.run(only="late")
@@ -448,7 +494,7 @@ class TestSeveralLocations:
         assert outcome.result == "success"
         assert log.events == ["exec p", "ensure late", "backup late", "exec q", "forget late daily=3", "exec f"]
 
-    def test_partial_runs_leave_the_state_of_the_job_alone(self, setup_for, log: Log) -> None:  # noqa: ANN001
+    def test_partial_runs_leave_the_state_of_the_job_alone(self, setup_for: SetupFactory, log: Log) -> None:
         s = setup_for({"backup.locations": "local,latecopy"})
         s.run()
         before = s.state.get("shop-db")
@@ -464,7 +510,7 @@ class TestSeveralLocations:
         assert after.locations["latecopy"].last_error == "restic copy failed on latecopy"
         assert after.locations["local"].last_result == "success"
 
-    def test_only_has_to_name_a_location_of_the_job(self, setup_for, log: Log) -> None:  # noqa: ANN001
+    def test_only_has_to_name_a_location_of_the_job(self, setup_for: SetupFactory, log: Log) -> None:
         s = setup_for({"backup.locations": "local"})
 
         outcome = s.run(only="late")
@@ -473,7 +519,7 @@ class TestSeveralLocations:
         assert "'late' is not one of the locations of this job" in (outcome.error or "")
         assert log.events == []
 
-    def test_locations_are_locked_for_the_run(self, setup_for, log: Log, tmp_path: Path) -> None:  # noqa: ANN001
+    def test_locations_are_locked_for_the_run(self, setup_for: SetupFactory, log: Log, tmp_path: Path) -> None:
         s = setup_for({"backup.locations": "local,latecopy"})
         locks = LocationLocks()
         s.runner._locks = locks
@@ -530,7 +576,7 @@ class TestPlan:
 
 
 class TestMaintenance:
-    def test_prune_and_check(self, setup_for, log: Log) -> None:  # noqa: ANN001
+    def test_prune_and_check(self, setup_for: SetupFactory, log: Log) -> None:
         s = setup_for({})
 
         prune = s.runner.maintain("prune", "local")
@@ -556,7 +602,7 @@ class TestMaintenance:
 
         assert log.events == ["check a 10%"]
 
-    def test_failure_is_recorded(self, setup_for, log: Log) -> None:  # noqa: ANN001
+    def test_failure_is_recorded(self, setup_for: SetupFactory, log: Log) -> None:
         s = setup_for({})
         log.failing = {"check:local"}
 
@@ -568,7 +614,7 @@ class TestMaintenance:
         assert part.last_result == "failure"
         assert part.last_success is None
 
-    def test_a_repository_that_does_not_exist_yet_is_skipped(self, setup_for, log: Log) -> None:  # noqa: ANN001
+    def test_a_repository_that_does_not_exist_yet_is_skipped(self, setup_for: SetupFactory, log: Log) -> None:
         s = setup_for({})
         log.missing = {"copy1"}
 
@@ -578,7 +624,7 @@ class TestMaintenance:
         assert log.events == []
         assert s.state.get_maintenance("copy1") == {}
 
-    def test_waits_for_running_jobs(self, setup_for, log: Log) -> None:  # noqa: ANN001
+    def test_waits_for_running_jobs(self, setup_for: SetupFactory, log: Log) -> None:
         s = setup_for({})
         locks = s.runner._locks
         finished = threading.Event()
@@ -589,3 +635,173 @@ class TestMaintenance:
             assert not finished.wait(0.3)
         assert finished.wait(5)
         assert log.events == ["prune copy1"]
+
+
+class TestDumps:
+    def test_a_postgres_dump_is_the_snapshot(self, setup_for: SetupFactory, log: Log) -> None:
+        s = setup_for({"backup.locations": "local", "backup.dump": "postgres", "backup.post": "q", "backup.final": "f"})
+
+        outcome = s.run()
+
+        assert outcome.result == "success"
+        assert log.events == ["ensure local", "dump local /shop-db.sql", "exec q", "forget local daily=3", "exec f"]
+        argv, filename, tags, env = log.dumps["local"]
+        assert filename == "/shop-db.sql"
+        assert tags == ["job:shop-db", "dump:postgres"]
+        assert argv[1:5] == ["-m", "backup", "_exec", "shop-db-1"]
+        assert "pg_dumpall" in argv[-1]
+        # the helper gets to Docker like we do, and nothing else of our environment
+        assert env == {"DOCKER_HOST": "tcp://proxy:2375"}
+        assert "backup local" not in log.events
+
+    def test_a_failing_dump_fails_the_run_and_post_still_runs(self, setup_for: SetupFactory, log: Log) -> None:
+        s = setup_for({"backup.locations": "local", "backup.dump": "mariadb", "backup.post": "q"})
+        log.failing = {"backup:local"}
+
+        outcome = s.run()
+
+        assert outcome.result == "failure"
+        assert log.events == ["ensure local", "dump local /shop-db.sql", "exec q"]
+
+    def test_the_container_has_to_be_running(self, setup_for: SetupFactory, log: Log) -> None:
+        s = setup_for({"backup.locations": "local", "backup.dump": "postgres"})
+        object.__setattr__(s.job.target, "running", False)
+
+        outcome = s.run()
+
+        assert outcome.result == "failure"
+        assert "isn't running, it can't be dumped" in (outcome.error or "")
+        assert log.events == []
+
+    def test_a_custom_command(self, setup_for: SetupFactory, log: Log) -> None:
+        s = setup_for({"backup.locations": "local", "backup.dump.command": "pg_dump -U app shop"})
+
+        s.run()
+
+        argv, filename, tags, _ = log.dumps["local"]
+        assert argv[-1] == "pg_dump -U app shop"
+        assert tags == ["job:shop-db", "dump:command"]
+        assert filename == "/shop-db.sql"
+
+    def test_sqlite_is_read_from_the_mount_and_stored_under_its_own_name(
+        self, setup_for: SetupFactory, log: Log
+    ) -> None:
+        s = setup_for({"backup.locations": "local", "backup.dump": "sqlite:/var/www/uploads/app.db"})
+
+        outcome = s.run()
+
+        assert outcome.result == "success"
+        argv, filename, tags, _ = log.dumps["local"]
+        assert argv[1:] == ["-m", "backup", "_sqlite", "/sources/uploads/app.db"]
+        assert filename == "/app.db"
+        assert tags == ["job:shop-db", "dump:sqlite", "src:/app.db=/var/www/uploads/app.db"]
+
+    def test_a_dump_goes_to_every_direct_location_and_is_copied_to_the_others(
+        self, setup_for: SetupFactory, log: Log
+    ) -> None:
+        s = setup_for({"backup.dump": "postgres"})
+
+        s.run()
+
+        assert [e for e in log.events if e.startswith(("dump", "copy"))] == [
+            "dump local /shop-db.sql",
+            "dump direct1 /shop-db.sql",
+            "copy copy1 <- local shop-db",
+        ]
+
+
+class TestStopping:
+    LABELS: ClassVar[dict[str, str]] = {"backup.locations": "local", "backup.stop": "true"}
+
+    def test_stop_then_backup_then_start_before_the_post_hooks(self, setup_for: SetupFactory, log: Log) -> None:
+        s = setup_for({**self.LABELS, "backup.stop.with": "app", "backup.pre": "p", "backup.post": "q"})
+
+        outcome = s.run()
+
+        assert outcome.result == "success"
+        assert log.events == [
+            "exec p",
+            "stop shop-app-1",
+            "stop shop-db-1",
+            "ensure local",
+            "backup local",
+            "start shop-db-1",
+            "start shop-app-1",
+            "exec q",
+            "forget local daily=3",
+        ]
+
+    def test_the_stopped_containers_are_recorded_while_they_are_stopped(
+        self, setup_for: SetupFactory, log: Log, tmp_path: Path
+    ) -> None:
+        s = setup_for({**self.LABELS, "backup.dump": "sqlite:/var/www/uploads/app.db"})
+
+        s.run()
+
+        assert log.during_backup == [["shop-db.json"]]
+        assert not list((tmp_path / "state" / "stopped").glob("*.json"))
+
+    def test_a_backup_that_fails_still_starts_everything(self, setup_for: SetupFactory, log: Log) -> None:
+        s = setup_for({**self.LABELS, "backup.stop.with": "app"})
+        log.failing = {"backup:local"}
+
+        outcome = s.run()
+
+        assert outcome.result == "failure"
+        assert log.events[-2:] == ["start shop-db-1", "start shop-app-1"]
+
+    def test_containers_that_were_not_running_are_left_alone(self, setup_for: SetupFactory, log: Log) -> None:
+        s = setup_for({**self.LABELS, "backup.stop.with": "app"})
+        log.running = {"shop-db-1"}
+
+        s.run()
+
+        assert [e for e in log.events if e.startswith(("stop", "start"))] == ["stop shop-db-1", "start shop-db-1"]
+
+    def test_a_container_that_cannot_be_stopped_is_a_failure_and_the_others_come_back(
+        self, setup_for: SetupFactory, log: Log
+    ) -> None:
+        s = setup_for({**self.LABELS, "backup.stop.with": "app", "backup.post": "q", "backup.final": "f"})
+        log.stop_fails = {"shop-db-1"}
+
+        outcome = s.run()
+
+        assert outcome.result == "failure"
+        assert "can't stop shop-db-1: no way" in (outcome.error or "")
+        assert log.events == ["stop shop-app-1", "stop shop-db-1", "start shop-app-1", "exec q", "exec f"]
+        assert not list((s.state.directory.parent / "stopped").glob("*.json"))
+
+    def test_a_service_without_a_container_stops_nothing(self, setup_for: SetupFactory, log: Log) -> None:
+        s = setup_for({**self.LABELS, "backup.stop.with": "worker", "backup.post": "q"})
+
+        outcome = s.run()
+
+        assert outcome.result == "failure"
+        assert "the service worker of the Compose project shop has no container" in (outcome.error or "")
+        assert log.events == ["exec q"]
+
+    def test_a_container_that_does_not_become_healthy_is_a_warning(self, setup_for: SetupFactory, log: Log) -> None:
+        s = setup_for({**self.LABELS, "backup.final": "[when=warning] w"})
+        log.unhealthy = {"shop-db-1"}
+
+        outcome = s.run()
+
+        assert outcome.result == "warning"
+        assert "shop-db-1 is not healthy" in (outcome.error or "")
+        assert "exec w" in log.events
+        assert s.state.get("shop-db").last_success is not None
+
+    def test_a_copy_only_run_does_not_stop_anything(self, setup_for: SetupFactory, log: Log) -> None:
+        s = setup_for({**self.LABELS, "backup.locations": "local,latecopy"})
+
+        s.run(only="latecopy")
+
+        assert not any(e.startswith(("stop", "start")) for e in log.events)
+
+    def test_a_direct_run_to_one_location_does_stop(self, setup_for: SetupFactory, log: Log) -> None:
+        s = setup_for({**self.LABELS, "backup.locations": "local,late"})
+
+        s.run(only="late")
+
+        assert "stop shop-db-1" in log.events
+        assert "start shop-db-1" in log.events
