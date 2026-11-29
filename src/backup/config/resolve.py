@@ -17,6 +17,8 @@ from typing import Any
 from backup.config.keys import Layer, Value
 from backup.config.model import GlobalConfig, LocationConfig
 from backup.config.types import NAME_PATTERN, Mode, OnError, Retention, Schedule
+from backup.errors import ConfigError
+from backup.hooks import parse_hooks
 
 BUILT_IN = "built-in default"
 
@@ -161,6 +163,17 @@ def resolve_job(config: GlobalConfig, job: Layer, default_name: Value[str], prob
         problems.append(f"{dump_restore.source}: only makes sense together with backup.dump or backup.dump.command")
     if stop_with and job.get("stop.with") and not stop.value:
         problems.append(f"{stop_with.source}: only used together with backup.stop=true")
+
+    for phase_name, hook_value in (
+        ("pre", inherited("pre")),
+        ("post", inherited("post")),
+        ("final", inherited("final")),
+    ):
+        if hook_value is not None:
+            try:
+                parse_hooks(phase_name, hook_value.value)  # pyright: ignore[reportArgumentType]
+            except ConfigError as error:
+                problems.append(f"{hook_value.source}: {error}")
 
     if problems or schedule is None or configured is None:
         return None

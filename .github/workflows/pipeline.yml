@@ -46,6 +46,13 @@ jobs:
       - name: Run tests
         run: uv run pytest
 
+      # The tests that run a real restic against a temporary repository
+      - name: Install restic
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends restic
+
+      - name: Run integration tests
+        run: uv run pytest -m integration
+
   docs:
     name: Docs
     runs-on: ubuntu-latest

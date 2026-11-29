@@ -73,4 +73,8 @@ COPY --from=builder /opt/venv /opt/venv
 # Runs as root: the backup has to read files of any owner. See the docs for running as a fixed UID.
 VOLUME ["/state", "/cache"]
 
+# No job is overdue, no last run failed. Needs no Docker access, only the state volume.
+HEALTHCHECK --interval=60s --timeout=10s --start-period=30s --retries=1 CMD ["backup", "healthcheck"]
+
 ENTRYPOINT ["/opt/venv/bin/backup"]
+CMD ["serve"]

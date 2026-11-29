@@ -130,3 +130,14 @@ jobs:
 ```
 
 The key is the name of the job. A container can be configured by its labels or by an entry here, not both.
+
+## Volumes
+
+| Path     | Holds                                                                                                                  |
+| -------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `/state` | The result of the last run of every job, one small file each. Without a volume, `backup jobs` forgets it on a restart. |
+| `/cache` | restic's cache, which makes every run after the first much faster, especially for remote locations.                    |
+
+Both are declared as volumes in the image. Mount named volumes (`backup-state:/state`, `backup-cache:/cache`) to keep
+them. Losing either one costs nothing but time: the state is rebuilt by the next runs, and the cache by the next run of
+restic.

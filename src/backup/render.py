@@ -1,7 +1,7 @@
 """Text output of `backup config` and `backup jobs`. Secrets are masked here, nothing else prints them."""
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import cast
 
@@ -10,6 +10,7 @@ from backup.config.model import GlobalConfig, LocationConfig
 from backup.config.resolve import JobSettings
 from backup.config.types import Schedule
 from backup.jobs import Job
+from backup.state import JobState
 
 MASK = "****"
 _URL_PASSWORD = re.compile(r"(://[^/:@\s]+:)[^@\s]+(@)")
@@ -84,6 +85,8 @@ def render_global(config: GlobalConfig) -> str:
         [
             _row("concurrency", config.concurrency),
             _row("include_stopped", config.include_stopped, str(config.include_stopped.value).lower()),
+            _row("state_dir", config.state_dir),
+            _row("overdue_factor", config.overdue_factor),
             _row(
                 "notifications.urls",
                 config.notification_urls,
@@ -183,14 +186,22 @@ def next_run_text(schedule: Schedule, now: datetime) -> str:
     return schedule.next_after(now).strftime("%Y-%m-%d %H:%M")
 
 
-def render_jobs(jobs: Sequence[Job], now: datetime) -> str:
+def last_run_text(state: JobState | None) -> str:
+    if state is None or state.last_finished is None or state.last_result is None:
+        return "never"
+    label = {"success": "ok", "warning": "warning", "failure": "FAILED"}.get(state.last_result, state.last_result)
+    return f"{label} {datetime.fromisoformat(state.last_finished).astimezone().strftime('%Y-%m-%d %H:%M')}"
+
+
+def render_jobs(jobs: Sequence[Job], now: datetime, states: Mapping[str, JobState] | None = None) -> str:
     if not jobs:
         return "No jobs: no container has backup.enable=true and there is no jobs: entry in the YAML file.\n"
-    rows: list[tuple[str, ...]] = [("JOB", "CONTAINER", "WHAT", "SCHEDULE", "NEXT RUN", "LOCATIONS")]
+    states = states or {}
+    rows: list[tuple[str, ...]] = [("JOB", "CONTAINER", "WHAT", "SCHEDULE", "NEXT RUN", "LAST RUN", "LOCATIONS")]
     for job in sorted(jobs, key=lambda j: j.name):
         s = job.settings
         if s is None:
-            rows.append((job.name, job.target.name if job.target else "-", "-", "-", "-", "PROBLEM, see below"))
+            rows.append((job.name, job.target.name if job.target else "-", "-", "-", "-", "-", "PROBLEM, see below"))
             continue
         locations = ", ".join(
             loc.name + (f" ({loc.own_schedule.value})" if loc.own_schedule else "") for loc in s.locations
@@ -203,6 +214,7 @@ def render_jobs(jobs: Sequence[Job], now: datetime) -> str:
                 what,
                 str(s.schedule.value),
                 next_run_text(s.schedule.value, now),
+                last_run_text(states.get(job.name)),
                 locations + (" !" if job.problems else ""),
             )
         )

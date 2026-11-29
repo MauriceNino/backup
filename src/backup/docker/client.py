@@ -8,21 +8,31 @@ used, which is what the socket proxy allowlist in the docs permits:
 - `GET /containers/json`
 - `GET /containers/{id}/json`
 - `GET /events`
+- `POST /containers/{id}/exec`, `POST /exec/{id}/start` and `GET /exec/{id}/json`, to run hook commands
 """
 
+import logging
 import os
+import queue
 import socket
-from collections.abc import Mapping
+import threading
+from collections.abc import Callable, Mapping, Sequence
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, cast
 
 import docker
 from docker.errors import DockerException, NotFound
 
+from backup.commands import CommandResult, truncate
 from backup.docker.convert import own_container_ids, target_from_inspect, target_from_summary
 from backup.targets import Target
 
 LABEL_ENABLE = "backup.enable"
+# What changes the list of jobs or their labels and mounts
+WATCHED_EVENTS = ["create", "start", "die", "destroy", "rename", "update"]
+
+log = logging.getLogger("backup")
 
 
 class DockerUnavailableError(Exception):
@@ -70,12 +80,64 @@ class DockerSource:
             f"tried {', '.join(candidates) or 'nothing'})"
         )
 
+    def exec(
+        self, container: str, argv: Sequence[str], *, user: str | None, env: Mapping[str, str], timeout: timedelta
+    ) -> CommandResult:
+        """Run a command in a container and wait for it. After the timeout we stop waiting: the Docker API has no way
+        to kill an exec, so the command itself may keep running in the container."""
+        results: queue.Queue[CommandResult] = queue.Queue(maxsize=1)
+
+        def work() -> None:
+            try:
+                created = self._client.api.exec_create(
+                    container,
+                    list(argv),
+                    environment=[f"{k}={v}" for k, v in env.items()],
+                    user=user or "",
+                    stdout=True,
+                    stderr=True,
+                    stdin=False,
+                    tty=False,
+                )
+                exec_id = str(created["Id"])
+                raw = self._client.api.exec_start(exec_id, stream=False, demux=False)
+                output = bytes(raw).decode(errors="replace")
+                code = self._client.api.exec_inspect(exec_id).get("ExitCode")
+                results.put(CommandResult(code if isinstance(code, int) else None, truncate(output)))
+            except DockerException as error:
+                results.put(CommandResult(None, error=_explain(error)))
+
+        threading.Thread(target=work, daemon=True).start()
+        try:
+            return results.get(timeout=timeout.total_seconds())
+        except queue.Empty:
+            return CommandResult(None, timed_out=True)
+
+    def watch(self, on_change: Callable[[], None], stop: threading.Event) -> None:
+        """Call `on_change` when containers are created, started, stopped or removed. Reconnects when the stream drops.
+        Blocks until `stop` is set, run it in a thread."""
+        delay = 1.0
+        while not stop.is_set():
+            try:
+                for event in self._client.events(decode=True, filters={"type": ["container"], "event": WATCHED_EVENTS}):
+                    delay = 1.0
+                    if stop.is_set():
+                        return
+                    if event:
+                        on_change()
+            except Exception as error:
+                if stop.is_set():
+                    return
+                log.warning("The Docker event stream broke (%s), reconnecting in %.0fs", _explain(error), delay)
+            stop.wait(delay)
+            delay = min(delay * 2, 60.0)
+
     def close(self) -> None:
         self._client.close()
 
 
 def _explain(error: Exception) -> str:
     text = str(error)
-    if "403" in text:
+    if "403 Client Error" in text or "405 Client Error" in text:
         return f"{text} (the Docker socket proxy denies the request, check its allowlist)"
     return text

@@ -10,6 +10,7 @@ from backup.config.model import GlobalConfig
 from backup.config.types import Schedule
 from backup.jobs import Job, build_jobs
 from backup.render import next_run_text
+from backup.state import JobState, StateStore
 from backup.targets import Target
 
 ENV = {
@@ -112,3 +113,36 @@ def test_next_run_is_in_the_future() -> None:
 
     assert next_run_text(Schedule.parse("@hourly"), datetime(2026, 1, 1, 10, 30)) == "2026-01-01 11:00"
     assert next_run_text(Schedule.parse("@every 6h"), datetime(2026, 1, 1)) == "every 6h"
+
+
+def test_healthcheck(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    env = {**ENV, "BACKUP_STATE_DIR": str(tmp_path)}
+    assert main(["healthcheck"], env) == 0
+    assert capsys.readouterr().out == "healthy\n"
+
+    StateStore(tmp_path).put("shop-db", JobState(last_result="failure", last_error="disk full"))
+
+    assert main(["healthcheck"], env) == 1
+    assert "shop-db: the last run failed (disk full)" in capsys.readouterr().err
+
+
+def test_healthcheck_with_an_invalid_configuration(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["healthcheck"], {**ENV, "BACKUP_OVERDUE_FACTOR": "0.5"}) == 1
+    assert "overdue_factor has to be at least 1" in capsys.readouterr().err
+
+
+def test_run_needs_jobs_or_all(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["run"], ENV) == 2
+    assert "Name the jobs to run, or use --all" in capsys.readouterr().err
+    assert main(["run", "a", "--all"], ENV) == 2
+
+
+def test_jobs_shows_the_last_run(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    fake_docker(monkeypatch, [DUMP_LABELS])
+    StateStore(tmp_path).put("c0", JobState(last_result="failure", last_finished="2026-11-30T04:00:00+00:00"))
+
+    assert main(["jobs"], {**ENV, "BACKUP_STATE_DIR": str(tmp_path)}) == 0
+
+    assert "FAILED 2026-11-30" in capsys.readouterr().out

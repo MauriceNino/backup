@@ -11,8 +11,9 @@ A label that isn't in this table is an error, so a typo (`backup.schedul`) doesn
 The job is shown with the problem by `backup jobs`.
 
 <Callout type="warn">
-  The labels for hooks, dumps, stopping, pings and `backup.exclude` are already read and validated, but they only take
-  effect in the versions that add running backups. The table says which label belongs to which part of the tool.
+  `backup.pre`, `backup.post`, `backup.final`, `backup.paths`, `backup.exclude` and the schedule and retention labels
+  work today. The labels for dumps, stopping, copies to other locations (`backup.mode.<location>`, `backup.on-error.<location>`)
+  and pings are read and validated, but only take effect in the versions that add those features.
 </Callout>
 
 | Label                         | Meaning                                                                                                     |

@@ -66,6 +66,8 @@ class GlobalConfig:
     notify_on: Value[tuple[NotifyOn, ...]]
     concurrency: Value[int]
     include_stopped: Value[bool]
+    state_dir: Value[str]
+    overdue_factor: Value[float]
     jobs: dict[str, YamlJob]
     warnings: list[str] = field(default_factory=lambda: [])
 

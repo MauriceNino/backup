@@ -3,7 +3,8 @@
 ## Quick Start
 
 The project uses [uv](https://github.com/astral-sh/uv) for dependency management and project orchestration.
-[restic](https://restic.net) is needed for the integration tests.
+[restic](https://restic.net) is needed for the integration tests (`uv run pytest -m integration`), which make real
+backups to a temporary repository.
 
 1.  **Fork and Clone** the repository.
 2.  **Install dependencies** (the `dev` group is included by default):
@@ -146,6 +147,9 @@ update one, change the version and both checksums (from `SHA256SUMS` on the rele
     `targets.py`, so it doesn't depend on Docker.
   - `mounts.py`: Matching the mounts of a container to the ones of the backup container.
   - `jobs.py`, `render.py`, `cli.py`: Building the jobs, printing them, and the `backup` command.
+  - `run.py`, `hooks.py`, `restic.py`, `commands.py`: One run of a job, its hooks, restic as a subprocess, and running
+    commands. Commands in containers come in as a function, so these don't import the Docker module.
+  - `scheduler.py`, `state.py`, `healthcheck.py`: When jobs are due, what is remembered between runs, and the health.
 - `tests/`: Test suite using `pytest`.
 - `examples/`: Docker Compose examples, one per feature or stack.
 - `docs/`: Documentation site (built with Next.js/Fumadocs).

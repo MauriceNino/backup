@@ -37,6 +37,9 @@ services:
       - uploads:/sources/uploads:ro
       # Where the backups go
       - ./backups:/repos/local
+      # Results of the runs and restic's cache
+      - backup-state:/state
+      - backup-cache:/cache
     secrets:
       - restic-password
     networks:
@@ -52,7 +55,8 @@ services:
     command:
       - '-allowfrom=backup'
       - '-listenip=0.0.0.0'
-      - '-allowGET=/(v[0-9.]+/)?(version|containers/json|containers/[a-zA-Z0-9_.-]+/json|events)'
+      - '-allowGET=^(/v[0-9.]+)?/(version|containers/json|containers/[a-zA-Z0-9_.-]+/json|events|exec/[a-f0-9]+/json)$$'
+      - '-allowPOST=^(/v[0-9.]+)?/(containers/[a-zA-Z0-9_.-]+/exec|exec/[a-f0-9]+/start)$$'
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     networks:
@@ -65,6 +69,8 @@ secrets:
 volumes:
   db:
   uploads:
+  backup-state:
+  backup-cache:
 
 networks:
   docker-socket:
@@ -96,7 +102,7 @@ locations:
 With a single location, containers use it without naming it. [Locations](configuration#locations) lists the settings of
 a location, and [Configuration](configuration) explains how defaults, locations and labels merge.
 
-## 3. Check it
+## 3. Check it, then run it
 
 ```bash
 docker compose up -d
@@ -104,14 +110,26 @@ docker compose exec backup backup jobs
 ```
 
 ```text
-JOB       CONTAINER   WHAT      SCHEDULE   NEXT RUN          LOCATIONS
-shop-app  shop-app-1  files     0 4 * * *  2026-12-01 04:00  local
-shop-db   shop-db-1   postgres  @hourly    2026-11-30 13:00  local
+JOB       CONTAINER   WHAT      SCHEDULE   NEXT RUN          LAST RUN  LOCATIONS
+shop-app  shop-app-1  files     0 4 * * *  2026-12-01 04:00  never     local
+shop-db   shop-db-1   postgres  @hourly    2026-11-30 13:00  never     local
 ```
 
 `backup jobs` lists what was found and checks every job. A volume that the backup container doesn't mount is reported
 with the exact line to add to its `volumes:`, and a typo in a label is an error instead of being ignored.
 `backup config` shows every effective setting and where it came from. See the [CLI reference](cli).
 
+The container runs the jobs on their schedules, and nothing runs right at startup. To try a job now:
+
+```bash
+docker compose exec backup backup run shop-app
+```
+
 Every container that you want to back up needs its data mounted into the backup container, see
-[Reading the data](concepts#reading-the-data).
+[Reading the data](concepts#reading-the-data). Add [hooks](hooks) to containers that need to be quiet while they are
+backed up.
+
+<Callout type="warn">
+  Database dumps (`backup.dump: postgres`) are not available yet, and a job that uses them fails when it runs. Until
+  they are, such a job can only back up the database's files, which is not safe while the database is running.
+</Callout>

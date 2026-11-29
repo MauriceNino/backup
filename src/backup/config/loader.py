@@ -14,10 +14,28 @@ from backup.config.types import ListType, NotifyOn, parse_location_name, split_l
 from backup.errors import ConfigError, ConfigProblems
 
 DEFAULT_CONFIG_FILE = "/config/backup.yml"
+DEFAULT_STATE_DIR = "/state"
 ENV_PREFIX = "BACKUP_"
 
-_TOP_LEVEL = ("defaults", "locations", "notifications", "jobs", "concurrency", "include_stopped")
-_RESERVED_ENV = ("CONFIG", "CONCURRENCY", "INCLUDE_STOPPED", "NOTIFICATIONS_URLS", "NOTIFICATIONS_ON")
+_TOP_LEVEL = (
+    "defaults",
+    "locations",
+    "notifications",
+    "jobs",
+    "concurrency",
+    "include_stopped",
+    "state_dir",
+    "overdue_factor",
+)
+_RESERVED_ENV = (
+    "CONFIG",
+    "CONCURRENCY",
+    "INCLUDE_STOPPED",
+    "STATE_DIR",
+    "OVERDUE_FACTOR",
+    "NOTIFICATIONS_URLS",
+    "NOTIFICATIONS_ON",
+)
 _LOCATION_ENV = re.compile(r"LOCATION_(?P<name>.+?)_ENV_(?P<var>.+)")
 
 
@@ -36,6 +54,8 @@ _YamlLoader.add_implicit_resolver(  # pyright: ignore[reportUnknownMemberType]
 
 _int = TypeAdapter(int)
 _bool = TypeAdapter(bool)
+_float = TypeAdapter(float)
+_str = TypeAdapter(str)
 _urls = TypeAdapter(ListType)
 _notify_on = TypeAdapter(Annotated[tuple[NotifyOn, ...], BeforeValidator(split_list)])
 
@@ -274,6 +294,20 @@ def load_global_config(env: Mapping[str, str]) -> GlobalConfig:
     if (raw := env.get(ENV_PREFIX + "INCLUDE_STOPPED")) is not None:
         include_stopped = _parse_single(_bool, raw, False, "env BACKUP_INCLUDE_STOPPED", problems)
 
+    state_dir: Value[str] = Value(DEFAULT_STATE_DIR, "built-in default")
+    if "state_dir" in document:
+        state_dir = _parse_single(_str, document["state_dir"], DEFAULT_STATE_DIR, "yaml state_dir", problems)
+    if (raw := env.get(ENV_PREFIX + "STATE_DIR")) is not None:
+        state_dir = Value(raw, "env BACKUP_STATE_DIR")
+
+    overdue_factor: Value[float] = Value(2.0, "built-in default")
+    if "overdue_factor" in document:
+        overdue_factor = _parse_single(_float, document["overdue_factor"], 2.0, "yaml overdue_factor", problems)
+    if (raw := env.get(ENV_PREFIX + "OVERDUE_FACTOR")) is not None:
+        overdue_factor = _parse_single(_float, raw, 2.0, "env BACKUP_OVERDUE_FACTOR", problems)
+    if overdue_factor.value < 1:
+        problems.append(f"{overdue_factor.source}: overdue_factor has to be at least 1")
+
     jobs = _yaml_jobs(_mapping(document.get("jobs"), "yaml jobs", problems), problems)
 
     warnings: list[str] = []
@@ -300,6 +334,8 @@ def load_global_config(env: Mapping[str, str]) -> GlobalConfig:
         notify_on=notify_on,
         concurrency=concurrency,
         include_stopped=include_stopped,
+        state_dir=state_dir,
+        overdue_factor=overdue_factor,
         jobs=jobs,
         warnings=warnings,
     )

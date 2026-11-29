@@ -1,0 +1,105 @@
+---
+title: Hooks and the run lifecycle
+description: Run commands before and after a backup, and what happens when something fails
+---
+
+A **run** is one execution of a job. Hooks are commands that run at fixed points of it, for example to flush a game
+server's world to disk before the backup and resume saving afterwards.
+
+## The run lifecycle
+
+1. **`pre`** hooks, in order.
+2. The snapshot is saved to the job's primary location.
+3. **`post`** hooks. `when` sees the result of steps 1 and 2. This is where an app is resumed (unlock tables, turn
+   saving back on), as early as possible.
+4. `restic forget` applies the retention of the job on that location.
+5. **`final`** hooks. `when` sees the result of the whole run. This is where notifications and webhooks belong.
+
+<Callout type="warn">
+  Only the primary location is backed up so far. Copies to other locations, `backup.stop` and database dumps are not
+  available yet: a job that uses `backup.stop` or `backup.dump` fails with a message that says so, and extra locations
+  are skipped with a warning.
+</Callout>
+
+The rules:
+
+- A failing `pre` command stops the run before the backup, and the run counts as failed. `post` and `final` hooks still
+  run, so a `post` command with the default `when=always` reliably undoes what a `pre` hook did.
+- A failing `post` command fails the run, because the app may not have been resumed. A failing `final` command only
+  turns a successful run into a warning, since the backup itself exists.
+- When the backup container is stopped (`SIGTERM`) during a run, the running restic is interrupted, the run counts as
+  failed with the error `interrupted`, and the `post` and `final` hooks still run before the container exits. Give it
+  time with `stop_grace_period` in the Compose file: a running hook is waited for, not interrupted.
+- A run result is `success`, `warning` or `failure`. A snapshot that is missing some files because they couldn't be read
+  is a `warning`. Everything else that goes wrong is a `failure`.
+
+## Writing hooks
+
+Each phase is a multiline string with one command per line. `#` comments a line out. Commands run through `sh -c` inside
+the container of the job.
+
+```yaml
+labels:
+  backup.pre: |
+    mc-rcon save-off
+    mc-rcon "save-all flush"
+    [on-error=continue] mc-rcon say "Backup starting"
+  backup.post: |
+    mc-rcon save-on
+  backup.final: |
+    [in=backup, when=failure] curl -fsS -d "Backup of $$BACKUP_JOB failed" https://ntfy.example.com/backups
+```
+
+<Callout>
+  Compose replaces `$VARIABLE` in the Compose file itself, so write `$$` for a dollar sign that the hook should see:
+  `$$BACKUP_JOB`. In a YAML file of the backup container (`backup.yml`) a single `$` is enough.
+</Callout>
+
+An optional `[key=value, ...]` block in front of a command sets options for that command:
+
+| Option     | Phases      | Values                                                                                             |
+| ---------- | ----------- | -------------------------------------------------------------------------------------------------- |
+| `when`     | post, final | `success`, `warning`, `failure`, combined with `+` (`success+warning`), or `always` (default).     |
+| `on-error` | pre         | `abort` (default): a failing command fails the run. `continue`: it is only logged.                 |
+| `in`       | all         | `container` (default, `docker exec` in the job's container) or `backup` (in the backup container). |
+| `user`     | all         | The user for `docker exec`.                                                                        |
+| `timeout`  | all         | How long to wait, like `30s` or `10m`. Default `5m`.                                               |
+| `shell`    | all         | `false` splits the line shell-style and runs it without a shell, for images that have none.        |
+
+A line only has options when it starts with `[` directly followed by an option name, so shell tests like
+`[ -f /x ] && ...` still work. Mistakes in the options (an unknown value, `when` in a `pre` hook) are reported by
+`backup jobs` and the job doesn't run.
+
+Setting a phase on a container replaces the default for that phase as a whole, lines are not merged. Defaults for all
+containers are set with `pre`, `post` and `final` in `defaults:` or the `BACKUP_PRE`, `BACKUP_POST` and `BACKUP_FINAL`
+variables, for example a global failure webhook as a `final` hook with `in=backup`.
+
+<Callout type="warn">
+  The Docker API can't kill a command in a container. When a command in a container hits its `timeout`, the run stops
+  waiting for it and counts it as failed, but the command may keep running in the container. Commands in the backup
+  container (`in=backup`) are killed.
+</Callout>
+
+## What hooks can see
+
+Every hook gets these variables, in the container and in the backup container:
+
+| Variable             | Value                                                      |
+| -------------------- | ---------------------------------------------------------- |
+| `BACKUP_JOB`         | The name of the job.                                       |
+| `BACKUP_PHASE`       | `pre`, `post` or `final`.                                  |
+| `BACKUP_RESULT`      | `success`, `warning` or `failure`. Not set in `pre` hooks. |
+| `BACKUP_SNAPSHOT_ID` | The id of the snapshot, if one was made.                   |
+| `BACKUP_ERROR`       | What went wrong, if anything.                              |
+
+Commands with `in=backup` also see the environment of the backup container, so a URL or token set there as an
+environment variable is available to them. Commands in the container only see the container's own environment and the
+variables above.
+
+For notifications, prefer the `notifications:` setting once it is available over a `curl` in a hook. The hook is for
+anything else.
+
+## Failures and the log
+
+The output of every hook goes to the log of the backup container (`docker compose logs backup`), together with the
+phase, the command and why it failed (`exit code 1`, `timed out after 5m`, or the Docker error).

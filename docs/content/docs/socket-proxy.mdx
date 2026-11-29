@@ -20,7 +20,8 @@ services:
     command:
       - '-allowfrom=backup' # the service name of the backup container
       - '-listenip=0.0.0.0'
-      - '-allowGET=/(v[0-9.]+/)?(version|containers/json|containers/[a-zA-Z0-9_.-]+/json|events)'
+      - '-allowGET=^(/v[0-9.]+)?/(version|containers/json|containers/[a-zA-Z0-9_.-]+/json|events|exec/[a-f0-9]+/json)$$'
+      - '-allowPOST=^(/v[0-9.]+)?/(containers/[a-zA-Z0-9_.-]+/exec|exec/[a-f0-9]+/start)$$'
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     networks:
@@ -41,21 +42,27 @@ networks:
 
 ## What is allowed
 
-| Request                             | Used for                                                                |
-| ----------------------------------- | ----------------------------------------------------------------------- |
-| `GET /version`                      | The Docker client detects the API version of the daemon.                |
-| `GET /containers/json`              | Finding the containers with a `backup.enable` label, with their mounts. |
-| `GET /containers/{id or name}/json` | Inspecting the backup container itself and the containers of `jobs:`.   |
-| `GET /events`                       | Noticing new and removed containers while running.                      |
+| Request                              | Used for                                                                |
+| ------------------------------------ | ----------------------------------------------------------------------- |
+| `GET /version`                       | The Docker client detects the API version of the daemon.                |
+| `GET /containers/json`               | Finding the containers with a `backup.enable` label, with their mounts. |
+| `GET /containers/{id or name}/json`  | Inspecting the backup container itself and the containers of `jobs:`.   |
+| `GET /events`                        | Noticing new, started, stopped and removed containers while running.    |
+| `POST /containers/{id or name}/exec` | Running a hook command in a container.                                  |
+| `POST /exec/{id}/start`              | Starting it and collecting its output.                                  |
+| `GET /exec/{id}/json`                | Reading its exit code.                                                  |
 
-All of them are read-only. Nothing else is needed for what the tool does today, which was checked with the proxy's debug
-log: without any one of these entries (except `/events`, which is used by later versions) the commands fail with a `403`
-and the message points at the proxy's allowlist.
+This is the exact list: it was checked against the proxy's debug log, and a run with hooks makes exactly these calls and
+no others. Without the three `exec` entries everything except hooks keeps working, and a hook fails with a message that
+points at the allowlist. The `-allowfrom` flag is the name of the backup container's Compose service, so only it can
+talk to the proxy.
 
 <Callout type="warn">
-  The allowlist grows with the features that need more: running hooks and dumps in containers needs `POST` for exec, and
-  stopping containers needs `POST` for stop and start. Each feature's page lists the exact additional entries, and the
-  list here is updated with it.
+  Allowing exec means the backup container can run any command in any container that it can name. The pattern above
+  doesn't limit which containers. To limit it, put the container names into the regular expression, for example
+  `containers/(shop-db-1|shop-web-1)/exec`, which also keeps hooks away from every other container on the host. Exec is
+  the one capability that is more than read-only, which is why the rest of the allowlist stays as small as it is.
+  Stopping containers (`backup.stop`), once it is available, adds `POST /containers/{id}/stop` and `/start`.
 </Callout>
 
 ## Why not tecnativa/docker-socket-proxy

@@ -76,7 +76,7 @@ def test_jobs_table(make_config: ConfigFactory) -> None:
     _, text = _jobs(make_config)
 
     lines = text.splitlines()
-    assert lines[0].split() == ["JOB", "CONTAINER", "WHAT", "SCHEDULE", "NEXT", "RUN", "LOCATIONS"]
+    assert lines[0].split() == ["JOB", "CONTAINER", "WHAT", "SCHEDULE", "NEXT", "RUN", "LAST", "RUN", "LOCATIONS"]
     assert lines[2].startswith("shop-web")
     assert "2026-12-01 04:00" in lines[2]
     assert "local, s3 (0 3 * * *)" in lines[2]

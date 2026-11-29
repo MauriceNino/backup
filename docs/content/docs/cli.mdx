@@ -52,3 +52,44 @@ problem.
 
 The CLI reads the same configuration as the container, so it needs the same environment. `docker compose exec` provides
 it. The Docker API is reached with `DOCKER_HOST`, like the Docker CLI does.
+
+## backup serve
+
+Runs the jobs on their schedules until it is stopped. This is the default command of the image, so the container does it
+without any arguments.
+
+- A job doesn't run when the container starts, only when it is due. A job whose previous run is still going when it
+  comes due again is skipped, with a warning in the log.
+- New, removed and restarted containers are noticed through the Docker event stream, and the full list is read again
+  every five minutes. Changes to labels need a restart of the container that has them (Docker doesn't change labels on a
+  running container). Changes to the YAML file or the environment of the backup container need a restart of the backup
+  container.
+- `BACKUP_CONCURRENCY` limits how many jobs run at once. Default `1`.
+- On `SIGTERM` (`docker stop`) running jobs are interrupted and their `post` and `final` hooks run before the container
+  exits, see [Hooks](hooks#the-run-lifecycle).
+
+## backup run
+
+```bash
+backup run JOB [JOB...]
+backup run --all
+```
+
+Runs jobs now, one after the other, and prints the result of each: `shop-db: success, snapshot 0a9c9aa0, 0.2 MiB added`.
+The log of the run goes to stderr. The exit code is `1` if any run failed.
+
+A manual run doesn't know about a scheduled run of the same job that is going on at the same time. restic copes with
+that, but the hooks of the two runs overlap, so wait for the scheduled one to finish.
+
+## backup healthcheck
+
+Prints `healthy` and exits `0`, or says what is wrong and exits `1`. It is the `HEALTHCHECK` of the image, so
+`docker compose ps` shows the container as unhealthy when:
+
+- the last run of any job **failed**. A `warning` is still healthy, and the next successful run makes it healthy again.
+- a job is **overdue**: it has no successful run within `overdue_factor` (default `2`) times its interval, counted from
+  its last success, or from when the job was first seen. For a cron schedule the interval is the gap between two runs.
+
+It reads the results of the runs from the state directory and needs no Docker access, so it also works when the socket
+proxy is down. A job that no longer exists is forgotten and can't be overdue. Use it with monitoring that watches the
+container's health, or call it yourself.
