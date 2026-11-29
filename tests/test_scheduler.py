@@ -1,12 +1,13 @@
 import threading
 from concurrent.futures import Executor, Future
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
+from backup.config.model import GlobalConfig
 from backup.config.types import Schedule
 from backup.jobs import Job, build_jobs
-from backup.run import RunOutcome
-from backup.scheduler import Plan, Scheduler, interval_seconds
+from backup.scheduler import Plan, Scheduler, Task, desired_tasks, interval_seconds
 from backup.state import StateStore
 from backup.targets import Mount, Target
 from tests.conftest import ConfigFactory
@@ -16,68 +17,121 @@ T0 = datetime(2026, 11, 30, 12, 30, tzinfo=UTC)
 UPLOADS = Mount("volume", "/up", "", "uploads", False)
 OWN = Target("own", "backup", {}, True, (Mount("volume", "/sources/up", "", "uploads", True),))
 
+YAML = """
+defaults:
+  locations: [local]
+locations:
+  local: {repository: /r/local, password: x}
+  s3: {repository: /r/s3, password: x, schedule: '0 3 * * *'}
+  b2: {repository: /r/b2, password: x, check_schedule: '@weekly', prune_schedule: '@monthly'}
+"""
 
-def jobs_for(make_config: ConfigFactory, *schedules: str) -> list[Job]:
+
+def jobs_for(config: GlobalConfig, *schedules: str, extra: dict[str, str] | None = None) -> list[Job]:
     targets = [
-        Target(
-            f"id{i}",
-            f"c{i}",
-            {"backup.enable": "true", "backup.schedule": s, "backup.locations": "local"},
-            True,
-            (UPLOADS,),
-        )
+        Target(f"id{i}", f"c{i}", {"backup.enable": "true", "backup.schedule": s, **(extra or {})}, True, (UPLOADS,))
         for i, s in enumerate(schedules)
     ]
-    return build_jobs(make_config(), targets, OWN, None, lambda _: None)
+    return build_jobs(config, targets, OWN, None, lambda _: None)
 
 
-def test_plan_does_not_run_at_startup(make_config: ConfigFactory) -> None:
-    plan = Plan()
-
-    added, removed = plan.update(jobs_for(make_config, "@hourly", "@every 10m"), T0)
-
-    assert (added, removed) == (["c0", "c1"], [])
-    assert plan.due(T0) == []
-    assert plan.next_run("c0") == datetime(2026, 11, 30, 13, 0, tzinfo=UTC)
-    assert plan.next_run("c1") == T0 + timedelta(minutes=10)
+def job_task(name: str) -> Task:
+    return Task("job", name)
 
 
-def test_plan_due_and_advance(make_config: ConfigFactory) -> None:
-    plan = Plan()
-    plan.update(jobs_for(make_config, "@hourly"), T0)
-    now = datetime(2026, 11, 30, 13, 0, 1, tzinfo=UTC)
+class TestDesiredTasks:
+    def test_job_and_maintenance_of_the_locations_it_uses(self, make_config: ConfigFactory) -> None:
+        config = make_config(YAML)
 
-    assert plan.due(now) == ["c0"]
-    plan.advance("c0", now)
+        tasks = desired_tasks(jobs_for(config, "@hourly"), config)
 
-    assert plan.due(now) == []
-    assert plan.next_run("c0") == datetime(2026, 11, 30, 14, 0, tzinfo=UTC)
+        assert set(tasks) == {job_task("c0"), Task("prune", "local")}
+        assert tasks[Task("prune", "local")] == Schedule.parse("@weekly")
+
+    def test_locations_with_their_own_schedule_and_check_schedules(self, make_config: ConfigFactory) -> None:
+        config = make_config(YAML)
+
+        tasks = desired_tasks(jobs_for(config, "@hourly", extra={"backup.locations": "local,s3,b2"}), config)
+
+        assert set(tasks) == {
+            job_task("c0"),
+            Task("location", "c0", "s3"),
+            Task("prune", "local"),
+            Task("prune", "s3"),
+            Task("prune", "b2"),
+            Task("check", "b2"),
+        }
+        assert tasks[Task("location", "c0", "s3")] == Schedule.parse("0 3 * * *")
+        assert tasks[Task("prune", "b2")] == Schedule.parse("@monthly")
+        assert tasks[Task("check", "b2")] == Schedule.parse("@weekly")
+
+    def test_the_schedule_of_a_location_can_come_from_the_job(self, make_config: ConfigFactory) -> None:
+        config = make_config(YAML)
+
+        tasks = desired_tasks(
+            jobs_for(config, "@hourly", extra={"backup.locations": "local,b2", "backup.schedule.b2": "@daily"}), config
+        )
+
+        assert tasks[Task("location", "c0", "b2")] == Schedule.parse("@daily")
+
+    def test_broken_jobs_schedule_nothing(self, make_config: ConfigFactory) -> None:
+        config = make_config(YAML)
+
+        assert desired_tasks(jobs_for(config, "@hourly", extra={"backup.nope": "1"}), config) == {}
 
 
-def test_plan_keeps_times_when_nothing_changed_and_replans_changes(make_config: ConfigFactory) -> None:
-    plan = Plan()
-    plan.update(jobs_for(make_config, "@hourly", "@daily"), T0)
-    later = T0 + timedelta(minutes=10)
+class TestPlan:
+    def test_does_not_run_at_startup(self) -> None:
+        plan = Plan()
 
-    added, removed = plan.update(jobs_for(make_config, "@hourly", "@every 5m"), later)
+        added, removed = plan.update(
+            {job_task("a"): Schedule.parse("@hourly"), job_task("b"): Schedule.parse("@every 10m")}, T0
+        )
 
-    assert (added, removed) == ([], [])
-    assert plan.next_run("c0") == datetime(2026, 11, 30, 13, 0, tzinfo=UTC)
-    assert plan.next_run("c1") == later + timedelta(minutes=5)
+        assert (added, removed) == ([job_task("a"), job_task("b")], [])
+        assert plan.due(T0) == []
+        assert plan.next_run(job_task("a")) == datetime(2026, 11, 30, 13, 0, tzinfo=UTC)
+        assert plan.next_run(job_task("b")) == T0 + timedelta(minutes=10)
 
+    def test_due_and_advance(self) -> None:
+        plan = Plan()
+        plan.update({job_task("a"): Schedule.parse("@hourly")}, T0)
+        now = datetime(2026, 11, 30, 13, 0, 1, tzinfo=UTC)
 
-def test_plan_removes_jobs_and_ignores_broken_ones(make_config: ConfigFactory) -> None:
-    plan = Plan()
-    plan.update(jobs_for(make_config, "@hourly", "@daily"), T0)
-    targets = [
-        Target("x", "c0", {"backup.enable": "true", "backup.schedule": "@hourly", "backup.nope": "1"}, True, (UPLOADS,))
-    ]
-    broken = build_jobs(make_config(), targets, OWN, None, lambda _: None)
+        assert plan.due(now) == [job_task("a")]
+        plan.advance(job_task("a"), now)
 
-    _, removed = plan.update(broken, T0)
+        assert plan.due(now) == []
+        assert plan.next_run(job_task("a")) == datetime(2026, 11, 30, 14, 0, tzinfo=UTC)
 
-    assert removed == ["c0", "c1"]
-    assert plan.due(T0 + timedelta(days=2)) == []
+    def test_keeps_times_when_nothing_changed_and_replans_changes(self) -> None:
+        plan = Plan()
+        plan.update({job_task("a"): Schedule.parse("@hourly"), job_task("b"): Schedule.parse("@daily")}, T0)
+        later = T0 + timedelta(minutes=10)
+
+        added, removed = plan.update(
+            {job_task("a"): Schedule.parse("@hourly"), job_task("b"): Schedule.parse("@every 5m")}, later
+        )
+
+        assert (added, removed) == ([], [])
+        assert plan.next_run(job_task("a")) == datetime(2026, 11, 30, 13, 0, tzinfo=UTC)
+        assert plan.next_run(job_task("b")) == later + timedelta(minutes=5)
+
+    def test_removes_tasks(self) -> None:
+        plan = Plan()
+        plan.update({job_task("a"): Schedule.parse("@hourly"), job_task("b"): Schedule.parse("@daily")}, T0)
+
+        _, removed = plan.update({job_task("a"): Schedule.parse("@hourly")}, T0)
+
+        assert removed == [job_task("b")]
+        assert plan.due(T0 + timedelta(days=2)) == [job_task("a")]
+
+    def test_missed_next(self) -> None:
+        plan = Plan()
+        plan.update({job_task("a"): Schedule.parse("@hourly")}, T0)
+
+        assert not plan.missed_next(job_task("a"), datetime(2026, 11, 30, 13, 59, tzinfo=UTC))
+        assert plan.missed_next(job_task("a"), datetime(2026, 11, 30, 14, 0, tzinfo=UTC))
 
 
 def test_interval_seconds() -> None:
@@ -87,7 +141,7 @@ def test_interval_seconds() -> None:
 
 
 class Inline(Executor):
-    """Runs work right away, or holds it back so a job looks like it is still running."""
+    """Runs work right away, or holds it back so a task looks like it is still running."""
 
     def __init__(self) -> None:
         self.held: list[Any] = []
@@ -109,72 +163,151 @@ class Inline(Executor):
         self.held.clear()
 
 
-def outcome(job: Job) -> RunOutcome:
-    return RunOutcome(job.name, "success", T0, T0)
+def make_scheduler(
+    config: GlobalConfig, tmp_path: Path, jobs: list[Job], ran: list[str], executor: Executor | None = None
+) -> Scheduler:
+    def run(task: Task, job: Job | None) -> None:
+        del job
+        ran.append(str(task))
 
-
-def test_scheduler_starts_due_jobs_and_skips_overlaps(make_config: ConfigFactory, tmp_path: Any) -> None:
-    jobs = jobs_for(make_config, "@hourly")
-    ran: list[str] = []
-    executor = Inline()
-    scheduler = Scheduler(
-        StateStore(tmp_path),
-        lambda: jobs,
-        lambda job: ran.append(job.name) or outcome(job),
-        executor,
-        threading.Event(),
-        threading.Event(),
+    return Scheduler(
+        config, StateStore(tmp_path), lambda: jobs, run, executor or Inline(), threading.Event(), threading.Event()
     )
-    scheduler.refresh(T0)
-    executor.hold = True
-
-    assert scheduler.tick(T0) == []
-    assert scheduler.tick(datetime(2026, 11, 30, 13, 0, 1, tzinfo=UTC)) == ["c0"]
-    # the next hour comes round while the first run hasn't finished
-    assert scheduler.tick(datetime(2026, 11, 30, 14, 0, 1, tzinfo=UTC)) == []
-    executor.release()
-    assert ran == ["c0"]
-    # and it runs again once it is free
-    assert scheduler.tick(datetime(2026, 11, 30, 15, 0, 1, tzinfo=UTC)) == ["c0"]
 
 
-def test_scheduler_records_jobs_in_the_state(make_config: ConfigFactory, tmp_path: Any) -> None:
-    store = StateStore(tmp_path)
-    jobs = jobs_for(make_config, "@hourly", "@daily")
-    scheduler = Scheduler(store, lambda: jobs, outcome, Inline(), threading.Event(), threading.Event())
-
-    scheduler.refresh(T0)
-
-    assert store.get("c0").interval == 3600
-    assert store.get("c1").interval == 86400
-    assert store.get("c0").since == T0.isoformat()
+def at(hour: int, minute: int = 0, second: int = 1) -> datetime:
+    return datetime(2026, 11, 30, hour, minute, second, tzinfo=UTC)
 
 
-def test_scheduler_survives_a_failing_discovery(make_config: ConfigFactory, tmp_path: Any) -> None:
-    jobs = jobs_for(make_config, "@hourly")
-    calls = {"n": 0}
+class TestScheduler:
+    def test_starts_due_tasks(self, make_config: ConfigFactory, tmp_path: Path) -> None:
+        config = make_config(YAML)
+        ran: list[str] = []
+        scheduler = make_scheduler(config, tmp_path, jobs_for(config, "@hourly"), ran)
+        scheduler.refresh(T0)
 
-    def discover() -> list[Job]:
-        calls["n"] += 1
-        if calls["n"] == 2:
-            raise RuntimeError("docker is down")
-        return jobs
+        assert scheduler.tick(T0) == []
+        assert scheduler.tick(at(13)) == [job_task("c0")]
+        assert ran == ["job c0"]
 
-    scheduler = Scheduler(StateStore(tmp_path), discover, outcome, Inline(), threading.Event(), threading.Event())
-    scheduler.refresh(T0)
-    scheduler.refresh(T0)
+    def test_a_due_task_waits_for_the_running_one_and_is_skipped_when_the_next_time_comes(
+        self, make_config: ConfigFactory, tmp_path: Path
+    ) -> None:
+        config = make_config(YAML)
+        ran: list[str] = []
+        executor = Inline()
+        scheduler = make_scheduler(config, tmp_path, jobs_for(config, "@hourly"), ran, executor)
+        scheduler.refresh(T0)
+        executor.hold = True
 
-    assert scheduler.tick(datetime(2026, 11, 30, 13, 0, 1, tzinfo=UTC)) == ["c0"]
+        assert scheduler.tick(at(13)) == [job_task("c0")]
+        # 14:00 comes while the 13:00 run is going: it waits, 15:00 skips it
+        assert scheduler.tick(at(14)) == []
+        assert scheduler.tick(at(14, 30)) == []
+        assert scheduler.tick(at(15)) == []
+        executor.release()
+        assert ran == ["job c0"]
+        assert scheduler.tick(at(15, 0, 2)) == []
+        assert scheduler.tick(at(16)) == [job_task("c0")]
 
+    def test_a_waiting_task_starts_as_soon_as_the_running_one_is_done(
+        self, make_config: ConfigFactory, tmp_path: Path
+    ) -> None:
+        config = make_config(YAML)
+        ran: list[str] = []
+        executor = Inline()
+        scheduler = make_scheduler(
+            config, tmp_path, jobs_for(config, "@hourly", extra={"backup.locations": "local,s3"}), ran, executor
+        )
+        scheduler.refresh(T0)
+        executor.hold = True
 
-def test_a_crashing_job_does_not_stop_the_scheduler(make_config: ConfigFactory, tmp_path: Any) -> None:
-    jobs = jobs_for(make_config, "@hourly")
+        # the job and the nightly upload of the same job are due together
+        assert scheduler.tick(at(3, 0, 1).replace(day=1, month=12)) == [Task("job", "c0")]
+        assert scheduler.tick(at(3, 0, 2).replace(day=1, month=12)) == []
+        executor.release()
+        assert scheduler.tick(at(3, 0, 3).replace(day=1, month=12)) == [Task("location", "c0", "s3")]
+        executor.release()
+        assert ran == ["job c0", "job c0 to s3"]
 
-    def crash(job: Job) -> RunOutcome:
-        raise RuntimeError(job.name)
+    def test_tasks_of_different_jobs_and_locations_run_side_by_side(
+        self, make_config: ConfigFactory, tmp_path: Path
+    ) -> None:
+        config = make_config(YAML)
+        ran: list[str] = []
+        executor = Inline()
+        scheduler = make_scheduler(config, tmp_path, jobs_for(config, "@hourly", "@hourly"), ran, executor)
+        scheduler.refresh(T0)
+        executor.hold = True
 
-    scheduler = Scheduler(StateStore(tmp_path), lambda: jobs, crash, Inline(), threading.Event(), threading.Event())
-    scheduler.refresh(T0)
+        assert scheduler.tick(at(13)) == [job_task("c0"), job_task("c1")]
 
-    assert scheduler.tick(datetime(2026, 11, 30, 13, 0, 1, tzinfo=UTC)) == ["c0"]
-    assert scheduler.tick(datetime(2026, 11, 30, 14, 0, 1, tzinfo=UTC)) == ["c0"]
+    def test_maintenance(self, make_config: ConfigFactory, tmp_path: Path) -> None:
+        config = make_config(YAML)
+        ran: list[str] = []
+        scheduler = make_scheduler(config, tmp_path, jobs_for(config, "@daily", extra={"backup.locations": "b2"}), ran)
+        scheduler.refresh(T0)
+
+        # the first of the month: the job (daily) and the monthly prune
+        assert set(scheduler.tick(datetime(2026, 12, 1, 0, 0, 1, tzinfo=UTC))) == {job_task("c0"), Task("prune", "b2")}
+        # the weekly check comes on the Sunday, and the prune not again before the next month
+        started = scheduler.tick(datetime(2026, 12, 7, 0, 0, 1, tzinfo=UTC))
+        assert Task("check", "b2") in started
+        assert Task("prune", "b2") not in started
+        assert Task("prune", "b2") in scheduler.tick(datetime(2027, 1, 1, 0, 0, 1, tzinfo=UTC))
+
+    def test_state_gets_the_intervals(self, make_config: ConfigFactory, tmp_path: Path) -> None:
+        config = make_config(YAML)
+        store = StateStore(tmp_path)
+        jobs = jobs_for(config, "@hourly", "@daily", extra={"backup.locations": "local,s3"})
+        scheduler = make_scheduler(config, tmp_path, jobs, [])
+
+        scheduler.refresh(T0)
+
+        assert store.get("c0").interval == 3600
+        assert store.get("c1").interval == 86400
+        assert store.get("c0").locations["s3"].interval == 86400
+        assert store.get("c0").since == T0.isoformat()
+        assert store.get_maintenance("local")["prune"].interval == 7 * 86400
+        assert store.get_maintenance("s3")["prune"].interval == 7 * 86400
+
+    def test_survives_a_failing_discovery(self, make_config: ConfigFactory, tmp_path: Path) -> None:
+        config = make_config(YAML)
+        jobs = jobs_for(config, "@hourly")
+        calls = {"n": 0}
+
+        def discover() -> list[Job]:
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise RuntimeError("docker is down")
+            return jobs
+
+        ran: list[str] = []
+        scheduler = Scheduler(
+            config,
+            StateStore(tmp_path),
+            discover,
+            lambda task, _job: ran.append(str(task)),
+            Inline(),
+            threading.Event(),
+            threading.Event(),
+        )
+        scheduler.refresh(T0)
+        scheduler.refresh(T0)
+
+        assert scheduler.tick(at(13)) == [job_task("c0")]
+
+    def test_a_crashing_task_does_not_stop_the_scheduler(self, make_config: ConfigFactory, tmp_path: Path) -> None:
+        config = make_config(YAML)
+        jobs = jobs_for(config, "@hourly")
+
+        def crash(task: Task, job: Job | None) -> None:
+            raise RuntimeError(str(task))
+
+        scheduler = Scheduler(
+            config, StateStore(tmp_path), lambda: jobs, crash, Inline(), threading.Event(), threading.Event()
+        )
+        scheduler.refresh(T0)
+
+        assert scheduler.tick(at(13)) == [job_task("c0")]
+        assert scheduler.tick(at(14)) == [job_task("c0")]

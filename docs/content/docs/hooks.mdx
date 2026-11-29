@@ -9,17 +9,20 @@ server's world to disk before the backup and resume saving afterwards.
 ## The run lifecycle
 
 1. **`pre`** hooks, in order.
-2. The snapshot is saved to the job's primary location.
+2. The snapshot is saved to the primary [location](locations) and to every location in `direct` mode.
 3. **`post`** hooks. `when` sees the result of steps 1 and 2. This is where an app is resumed (unlock tables, turn
    saving back on), as early as possible.
-4. `restic forget` applies the retention of the job on that location.
-5. **`final`** hooks. `when` sees the result of the whole run. This is where notifications and webhooks belong.
+4. The snapshot is copied to every location in `copy` mode.
+5. `restic forget` applies the retention of the job on each location that was written to.
+6. **`final`** hooks. `when` sees the result of the whole run, including the copies. This is where notifications and
+   webhooks belong.
 
 <Callout type="warn">
-  Only the primary location is backed up so far. Copies to other locations, `backup.stop` and database dumps are not
-  available yet: a job that uses `backup.stop` or `backup.dump` fails with a message that says so, and extra locations
-  are skipped with a warning.
+  `backup.stop` and database dumps are not available yet: a job that uses them fails with a message that says so.
 </Callout>
+
+A location with a [schedule of its own](schedules#per-location-schedules) isn't part of this run. A copy-only run for it
+has no hooks at all.
 
 The rules:
 
@@ -31,7 +34,8 @@ The rules:
   failed with the error `interrupted`, and the `post` and `final` hooks still run before the container exits. Give it
   time with `stop_grace_period` in the Compose file: a running hook is waited for, not interrupted.
 - A run result is `success`, `warning` or `failure`. A snapshot that is missing some files because they couldn't be read
-  is a `warning`. Everything else that goes wrong is a `failure`.
+  is a `warning`, and so is a location that failed but has `on_error: warn`. Everything else that goes wrong is a
+  `failure`.
 
 ## Writing hooks
 

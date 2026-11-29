@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 from backup import get_version
+from backup.commands import CommandResult
 from backup.config.loader import load_global_config
 from backup.config.model import GlobalConfig
 from backup.docker.client import DockerSource, DockerUnavailableError
@@ -20,7 +21,7 @@ from backup.healthcheck import problems as health_problems
 from backup.jobs import Job, build_jobs
 from backup.render import render_config, render_jobs
 from backup.run import JobRunner, RunOutcome
-from backup.scheduler import Scheduler
+from backup.scheduler import Scheduler, Task
 from backup.state import StateStore
 
 log = logging.getLogger("backup")
@@ -36,6 +37,9 @@ def build_parser() -> argparse.ArgumentParser:
     run = commands.add_parser("run", help="run jobs now")
     run.add_argument("jobs", nargs="*", metavar="JOB", help="the jobs to run")
     run.add_argument("--all", action="store_true", help="run every job")
+    run.add_argument("--location", metavar="NAME", help="only serve this location of the jobs")
+    check = commands.add_parser("check", help="check the repositories of the locations")
+    check.add_argument("--location", metavar="NAME", help="only check this location")
     commands.add_parser("healthcheck", help="exit 1 if a job failed or is overdue")
     return parser
 
@@ -133,8 +137,18 @@ def cmd_serve(env: Mapping[str, str]) -> int:
     signal.signal(signal.SIGINT, shut_down)
     state = StateStore(config.state_dir.value)
     runner = JobRunner(config, state, in_container=source.exec, cancel=stop)
-    executor = ThreadPoolExecutor(max_workers=config.concurrency.value, thread_name_prefix="job")
-    scheduler = Scheduler(state, lambda: discover_jobs(config, source), runner.run, executor, stop, wake)
+    executor = ThreadPoolExecutor(max_workers=config.concurrency.value, thread_name_prefix="task")
+
+    def run_task(task: Task, job: Job | None) -> object:
+        if task.kind == "job" and job:
+            return runner.run(job)
+        if task.kind == "location" and job:
+            return runner.run(job, only=task.location)
+        if task.kind in ("prune", "check"):
+            return runner.maintain(task.kind, task.name)
+        return None
+
+    scheduler = Scheduler(config, state, lambda: discover_jobs(config, source), run_task, executor, stop, wake)
     threading.Thread(target=source.watch, args=(wake.set, stop), daemon=True).start()
     log.info("backup %s started", get_version())
     try:
@@ -147,7 +161,26 @@ def cmd_serve(env: Mapping[str, str]) -> int:
     return 0
 
 
-def cmd_run(env: Mapping[str, str], names: Sequence[str], everything: bool) -> int:
+def select_runs(
+    jobs: Sequence[Job], names: Sequence[str], everything: bool, location: str | None
+) -> tuple[list[Job], list[str]]:
+    """The jobs to run, and what is wrong with the request. With a location, only the jobs that use it: named jobs that
+    don't are mistakes, with `--all` they are just left out."""
+    by_name = {job.name: job for job in jobs}
+    chosen = list(jobs) if everything else [by_name[name] for name in names]
+    if location is None:
+        return chosen, []
+    selected: list[Job] = []
+    mistakes: list[str] = []
+    for job in chosen:
+        if job.settings and location in [loc.name for loc in job.settings.locations]:
+            selected.append(job)
+        elif not everything:
+            mistakes.append(f"{job.name} doesn't back up to {location}")
+    return selected, mistakes
+
+
+def cmd_run(env: Mapping[str, str], names: Sequence[str], everything: bool, location: str | None) -> int:
     config = _load(env)
     if config is None:
         return 1
@@ -174,13 +207,44 @@ def cmd_run(env: Mapping[str, str], names: Sequence[str], everything: bool) -> i
     signal.signal(signal.SIGINT, interrupt)
     signal.signal(signal.SIGTERM, interrupt)
     runner = JobRunner(config, StateStore(config.state_dir.value), in_container=source.exec, cancel=cancel)
-    failed = False
-    for job in jobs if everything else [by_name[name] for name in names]:
-        outcome = runner.run(job)
+    selected, mistakes = select_runs(jobs, names, everything, location)
+    for mistake in mistakes:
+        _err(mistake + "\n")
+    failed = bool(mistakes)
+    for job in selected:
+        outcome = runner.run(job, only=location)
         _out(_describe(outcome) + "\n")
         failed = failed or outcome.result == "failure"
     source.close()
     return 1 if failed else 0
+
+
+def cmd_check(env: Mapping[str, str], location: str | None) -> int:
+    config = _load(env)
+    if config is None:
+        return 1
+    if location is not None and location not in config.locations:
+        _err(f"Unknown location {location!r}. Locations: {', '.join(config.locations) or 'none'}\n")
+        return 2
+    _logging()
+    cancel = threading.Event()
+
+    def interrupt(_signum: int, _frame: object) -> None:
+        cancel.set()
+
+    signal.signal(signal.SIGINT, interrupt)
+    signal.signal(signal.SIGTERM, interrupt)
+    runner = JobRunner(config, StateStore(config.state_dir.value), in_container=_no_docker, cancel=cancel)
+    failed = False
+    for name in [location] if location else list(config.locations):
+        outcome = runner.maintain("check", name)
+        _out(f"{name}: {'ok' if outcome.result == 'success' else outcome.error}\n")
+        failed = failed or outcome.result == "failure"
+    return 1 if failed else 0
+
+
+def _no_docker(*_args: object, **_kwargs: object) -> CommandResult:
+    return CommandResult(None, error="there is no container to run this in")
 
 
 def cmd_healthcheck(env: Mapping[str, str]) -> int:
@@ -209,7 +273,9 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None
         case "serve":
             return cmd_serve(env)
         case "run":
-            return cmd_run(env, args.jobs, args.all)
+            return cmd_run(env, args.jobs, args.all, args.location)
+        case "check":
+            return cmd_check(env, args.location)
         case "healthcheck":
             return cmd_healthcheck(env)
         case _:

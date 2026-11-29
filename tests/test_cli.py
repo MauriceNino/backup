@@ -5,7 +5,8 @@ from pathlib import Path
 import pytest
 
 from backup import cli, get_version
-from backup.cli import main
+from backup.cli import main, select_runs
+from backup.config.loader import load_global_config
 from backup.config.model import GlobalConfig
 from backup.config.types import Schedule
 from backup.jobs import Job, build_jobs
@@ -146,3 +147,34 @@ def test_jobs_shows_the_last_run(
     assert main(["jobs"], {**ENV, "BACKUP_STATE_DIR": str(tmp_path)}) == 0
 
     assert "FAILED 2026-11-30" in capsys.readouterr().out
+
+
+class TestSelectRuns:
+    def jobs(self) -> list[Job]:
+        config = load_global_config(
+            {
+                "BACKUP_SCHEDULE": "@daily",
+                "BACKUP_LOCATION_A_REPOSITORY": "/a",
+                "BACKUP_LOCATION_A_PASSWORD": "x",
+                "BACKUP_LOCATION_B_REPOSITORY": "/b",
+                "BACKUP_LOCATION_B_PASSWORD": "x",
+            }
+        )
+        targets = [
+            Target("1", "one", {"backup.enable": "true", "backup.locations": "a,b"}, True, ()),
+            Target("2", "two", {"backup.enable": "true", "backup.locations": "a", "backup.dump": "postgres"}, True, ()),
+        ]
+        return build_jobs(config, targets, None, "x", lambda _: None)
+
+    def test_without_a_location(self) -> None:
+        jobs = self.jobs()
+
+        assert select_runs(jobs, ["two"], False, None) == ([jobs[1]], [])
+        assert select_runs(jobs, [], True, None) == (jobs, [])
+
+    def test_with_a_location_only_jobs_that_use_it(self) -> None:
+        jobs = self.jobs()
+
+        assert select_runs(jobs, [], True, "b") == ([jobs[0]], [])
+        assert select_runs(jobs, ["one", "two"], False, "b") == ([jobs[0]], ["two doesn't back up to b"])
+        assert select_runs(jobs, ["two"], False, "a") == ([jobs[1]], [])

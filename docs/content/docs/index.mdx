@@ -13,8 +13,8 @@ labels: what to back up, when, where to, and what to run before and after. Backu
 
 - **No 1:1 coupling.** One backup container serves the whole host. A container opts in with `backup.enable`, and nothing
   is backed up unless it asks for it.
-- **Several [locations](configuration#locations).** A local directory, S3, B2, SFTP, a REST server or anything rclone
-  supports, each with its own retention and schedule.
+- **Several [locations](locations).** A local directory, S3, B2, SFTP, a REST server or anything rclone supports, each
+  with its own retention and schedule.
 - **Settings merge key by key.** A container only sets what differs from the [defaults](configuration#defaults): the
   database hourly, a file share nightly.
 - **Any Docker Compose setup.** Web apps, databases, home lab services or game servers. Everything a container needs is
@@ -23,9 +23,9 @@ labels: what to back up, when, where to, and what to run before and after. Backu
 
 <Callout type="warn">
   This project is under development and nothing is released yet. These docs grow together with the code, so they only
-  describe what already exists. Right now the tool backs up the files of containers to one location, runs
-  [hooks](hooks), applies retention and schedules runs. Copies to more locations, restoring, database dumps, stopping
-  containers and notifications arrive in the next versions.
+  describe what already exists. Right now the tool backs up the files of containers to several [locations](locations),
+  runs [hooks](hooks), applies retention, prunes and checks, and runs everything on [schedules](schedules). Restoring,
+  database dumps, stopping containers and notifications arrive in the next versions.
 </Callout>
 
 Start with [Getting started](getting-started), then read how the [concepts](concepts) fit together.

@@ -1,0 +1,91 @@
+---
+title: Schedules and retention
+description: When jobs run, how long snapshots are kept, and how prune and check fit in
+---
+
+## Schedules
+
+A schedule is a cron expression with five fields, one of the aliases `@hourly`, `@daily`, `@weekly`, `@monthly` and
+`@yearly`, or a fixed interval: `@every 6h`, `@every 90m`, `@every 1h30m`.
+
+```yaml
+labels:
+  backup.schedule: '0 4 * * *' # every day at 04:00
+```
+
+Cron expressions use the time zone of the container, which is UTC unless you set `TZ` (`TZ=Europe/Berlin`). `@every`
+counts from the start of the container, and no job runs at startup, only when it is due.
+
+Runs of the same job never overlap. A run that comes due while the previous one is still going waits for it, and is
+skipped with a warning in the log when the next time has come as well. Different jobs run side by side, up to
+`BACKUP_CONCURRENCY` (default `1`).
+
+## Per-location schedules
+
+The schedule of a job (`backup.schedule`, or `schedule` in `defaults:`) runs the job for its primary location and for
+every other location that has no schedule of its own. A location with its own schedule is served on that instead, which
+is how a database can be backed up to the local disk every hour but uploaded once a night:
+
+```yaml
+labels:
+  backup.enable: 'true'
+  backup.schedule: '@hourly'
+  backup.schedule.s3: '0 3 * * *'
+```
+
+The schedule of a location is set in the `locations:` of the YAML file (`schedule`) for all jobs, or per job with
+`backup.schedule.<location>`. What happens at that time depends on the mode of the location:
+
+- **`copy`:** a copy-only run. It copies the snapshots that the primary has and this location lacks, then applies the
+  retention. There are no hooks and nothing is read from the container, so it costs the app nothing.
+- **`direct`:** a full run to that location alone: `pre` hooks, the snapshot, `post` hooks, retention and `final` hooks.
+
+The primary location is always served on the schedule of the job, so a schedule on it is ignored (and a
+`backup.schedule.<primary>` label is reported as a mistake).
+
+You can run the same thing by hand with `backup run JOB --location NAME`.
+
+## Retention
+
+Retention decides which snapshots `restic forget` keeps after every run, and it is set per location:
+
+```text
+daily=3,weekly=2,monthly=2
+```
+
+| Key                                              | Keeps                                                                         |
+| ------------------------------------------------ | ----------------------------------------------------------------------------- |
+| `last`                                           | The most recent snapshots.                                                    |
+| `hourly`, `daily`, `weekly`, `monthly`, `yearly` | The newest snapshot of each of that many hours, days, weeks, months or years. |
+| `within`                                         | Everything of that age, like `within=30d`.                                    |
+
+The retention of a job in a location is, from lowest to highest priority: `retention` in `defaults:`, the job's
+`backup.retention`, the `retention` of the location, and the job's `backup.retention.<location>`. See
+[how settings merge](labels#how-settings-merge). A location without any retention keeps everything.
+
+The retention of a job only applies to the snapshots of that job, and snapshots are only forgotten in the locations that
+were written to in that run. A forgotten snapshot's data stays in the repository until the next prune.
+
+## Prune and check
+
+`restic forget` only marks snapshots as gone. `restic prune` removes their data from the repository. It needs an
+exclusive lock and reads a lot on remote locations, so it isn't run after every backup, but on the `prune_schedule` of
+the location (default `@weekly`). `check` verifies the repository and is off until the location has a `check_schedule`.
+With `check_read_data_subset: 10%` it also reads a part of the data, which is the only way to find damage inside the
+packs, and a different part on every run.
+
+```yaml
+locations:
+  s3:
+    repository: s3:https://s3.eu-central-1.amazonaws.com/my-bucket/backups
+    password_file: /run/secrets/restic-password
+    prune_schedule: '0 5 * * 0'
+    check_schedule: '0 6 * * 0'
+    check_read_data_subset: 10%
+```
+
+While a prune or check runs on a location, new runs that use it wait, and it waits for the runs that are going. A
+location that no job uses isn't pruned or checked. A repository that doesn't exist yet is skipped.
+
+`backup check` runs a check now, on every location or on one (`--location`). The [health check](cli#backup-healthcheck)
+fails when the last prune or check of a location failed.

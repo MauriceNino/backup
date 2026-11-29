@@ -75,6 +75,8 @@ ignore = [
 "tests/**" = [
     "S105", # test passwords
     "S106",
+    "S603", # subprocess with fixed commands
+    "S607",
 ]
 
 [tool.ruff.lint.isort]

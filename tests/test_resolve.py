@@ -90,10 +90,20 @@ class TestPrecedence:
         )
 
     def test_per_location_schedule_label(self, make_config: ConfigFactory) -> None:
-        settings = ok(make_config(), {"backup.schedule.s3": "@weekly", "backup.schedule.local": "@every 30m"})
+        settings = ok(make_config(), {"backup.schedule.s3": "@weekly"})
 
         assert str(loc(settings, "s3").own_schedule.value) == "@weekly"  # pyright: ignore[reportOptionalMemberAccess]
-        assert str(loc(settings, "local").own_schedule.value) == "@every 30m"  # pyright: ignore[reportOptionalMemberAccess]
+        assert loc(settings, "local").own_schedule is None
+
+    def test_the_primary_is_always_on_the_job_schedule(self, make_config: ConfigFactory) -> None:
+        # a schedule on the location block is ignored where it is the primary...
+        settings = ok(make_config(), {"backup.locations": "s3,local"})
+        assert loc(settings, "s3").own_schedule is None
+        assert loc(settings, "local").own_schedule is None
+
+        # ...and a label that asks for it is a mistake
+        _, problems = resolve(make_config(), {"backup.schedule.local": "@every 30m"})
+        assert "label backup.schedule.local: local is the primary location" in problems
 
     def test_mode_and_on_error(self, make_config: ConfigFactory) -> None:
         settings = ok(make_config(), {})
@@ -225,3 +235,32 @@ class TestProblems:
         _, problems = resolve(make_config(), {"backup.name": "a b"})
 
         assert "invalid name" in problems
+
+
+class TestCopyCredentials:
+    YAML = """
+defaults:
+  schedule: '@daily'
+  locations: [a, b]
+locations:
+  a: {repository: 's3:https://x/a', password: x, env: {AWS_ACCESS_KEY_ID: one, AWS_SECRET_ACCESS_KEY: s}}
+  b: {repository: 's3:https://y/b', password: x, env: {AWS_ACCESS_KEY_ID: two, AWS_SECRET_ACCESS_KEY: s}}
+"""
+
+    def test_two_sets_of_credentials_cannot_be_copied_between(self, make_config: ConfigFactory) -> None:
+        _, problems = resolve(make_config(self.YAML), {})
+
+        assert "b can't be a copy of a: both set AWS_ACCESS_KEY_ID to different values" in problems
+        assert "backup.mode.b=direct" in problems
+
+    def test_direct_mode_has_no_such_limit(self, make_config: ConfigFactory) -> None:
+        settings, problems = resolve(make_config(self.YAML), {"backup.mode.b": "direct"})
+
+        assert settings is not None, problems
+
+    def test_same_credentials_are_fine(self, make_config: ConfigFactory) -> None:
+        yaml = self.YAML.replace("one", "two")
+
+        settings, problems = resolve(make_config(yaml), {})
+
+        assert settings is not None, problems

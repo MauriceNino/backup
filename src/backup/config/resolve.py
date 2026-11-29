@@ -19,6 +19,7 @@ from backup.config.model import GlobalConfig, LocationConfig
 from backup.config.types import NAME_PATTERN, Mode, OnError, Retention, Schedule
 from backup.errors import ConfigError
 from backup.hooks import parse_hooks
+from backup.restic import copy_conflicts
 
 BUILT_IN = "built-in default"
 
@@ -127,7 +128,10 @@ def resolve_job(config: GlobalConfig, job: Layer, default_name: Value[str], prob
             JobLocation(
                 name=location_name,
                 primary=primary,
-                own_schedule=pick(job.get("schedule", location_name), _location_value(lc, "schedule", loc.schedule)),
+                # The primary location is always served on the job's schedule
+                own_schedule=None
+                if primary
+                else pick(job.get("schedule", location_name), _location_value(lc, "schedule", loc.schedule)),
                 retention=pick(
                     job.get("retention", location_name),
                     _location_value(lc, "retention", loc.retention),
@@ -147,6 +151,25 @@ def resolve_job(config: GlobalConfig, job: Layer, default_name: Value[str], prob
                 or Value(loc.on_error, BUILT_IN),
             )
         )
+
+    if job_locations:
+        primary_location = job_locations[0]
+        if own := job.get("schedule", primary_location.name):
+            problems.append(
+                f"{own.source}: {primary_location.name} is the primary location, which is served on the job's "
+                "schedule. Remove it, or list another location first."
+            )
+        source = config.locations[primary_location.name].location
+        for other in job_locations[1:]:
+            if other.mode.value != "copy":
+                continue
+            conflicts = copy_conflicts(source, config.locations[other.name].location)
+            if conflicts:
+                problems.append(
+                    f"{other.mode.source}: {other.name} can't be a copy of {primary_location.name}: both set "
+                    f"{', '.join(conflicts)} to different values, and restic copy has one set of credentials for both. "
+                    f"Set backup.mode.{other.name}=direct (or mode: direct on the location)."
+                )
 
     stop = inherited("stop") or Value(False, BUILT_IN)
     stop_with = inherited("stop.with")

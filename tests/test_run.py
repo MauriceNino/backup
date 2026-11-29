@@ -7,14 +7,29 @@ import pytest
 
 from backup.commands import CommandResult
 from backup.config.model import GlobalConfig, Location
+from backup.config.resolve import JobLocation
 from backup.config.types import Retention
 from backup.jobs import Job, build_jobs
-from backup.restic import BackupOutcome, ResticError
-from backup.run import JobRunner, RunOutcome
+from backup.locks import LocationLocks
+from backup.restic import BackupOutcome, Repo, ResticError
+from backup.run import JobRunner, make_plan
 from backup.state import StateStore
 from backup.targets import Mount, Target
 from tests.conftest import ConfigFactory
 
+YAML = """
+defaults:
+  schedule: '@daily'
+  locations: [local, copy1, direct1]
+  retention: {daily: 3}
+locations:
+  local: {repository: /r/local, password: x}
+  copy1: {repository: /r/copy1, password: x, retention: {daily: 7}}
+  direct1: {repository: /r/direct1, password: x, mode: direct, on_error: warn}
+  copy2: {repository: /r/copy2, password: x, on_error: warn}
+  late: {repository: /r/late, password: x, mode: direct, schedule: '@weekly'}
+  latecopy: {repository: /r/latecopy, password: x, schedule: '@weekly'}
+"""
 UPLOADS = Mount("volume", "/var/www/uploads", "", "uploads", False)
 OWN = Target("own", "backup", {}, True, (Mount("volume", "/sources/uploads", "", "uploads", True),))
 
@@ -24,31 +39,52 @@ class Log:
 
     def __init__(self) -> None:
         self.events: list[str] = []
+        # "exec <command>", "backup:<location>", "copy:<location>", "forget:<location>", "prune:<location>", ...
         self.failing: set[str] = set()
+        self.incomplete: set[str] = set()
+        self.missing: set[str] = set()
         self.envs: dict[str, Mapping[str, str]] = {}
+        self.backups: dict[str, tuple[list[str], list[str], list[str]]] = {}
 
 
 class FakeRepo:
-    def __init__(self, log: Log, *, backup_error: str | None = None, warning: str | None = None) -> None:
+    def __init__(self, log: Log, name: str, location: Location) -> None:
         self.log = log
-        self.backup_error = backup_error
-        self.warning = warning
-        self.backups: list[tuple[list[str], list[str], list[str]]] = []
+        self.name = name
+        self.location = location
 
-    def ensure(self) -> None:
-        self.log.events.append("ensure")
+    def _maybe_fail(self, what: str) -> None:
+        if f"{what}:{self.name}" in self.log.failing:
+            raise ResticError(f"restic {what} failed on {self.name}")
+
+    def exists(self) -> bool:
+        return self.name not in self.log.missing
+
+    def ensure(self, copy_from: Repo | None = None) -> None:
+        self.log.events.append(f"ensure {self.name}" + (f" from {copy_from.name}" if copy_from else ""))
 
     def backup_paths(self, paths: Sequence[str], excludes: Sequence[str], tags: Sequence[str]) -> BackupOutcome:
-        self.log.events.append("backup")
-        self.backups.append((list(paths), list(excludes), list(tags)))
-        if self.backup_error:
-            raise ResticError(self.backup_error)
-        return BackupOutcome("snap1234abcd", 1024, self.warning)
+        self.log.events.append(f"backup {self.name}")
+        self.log.backups[self.name] = (list(paths), list(excludes), list(tags))
+        self._maybe_fail("backup")
+        warning = "some files couldn't be read" if self.name in self.log.incomplete else None
+        return BackupOutcome(f"snap-{self.name}", 1024, warning)
+
+    def copy_from(self, source: Repo, job: str) -> None:
+        self.log.events.append(f"copy {self.name} <- {source.name} {job}")
+        self._maybe_fail("copy")
 
     def forget(self, job: str, retention: Retention) -> None:
-        self.log.events.append(f"forget {job} {retention}")
-        if "forget" in self.log.failing:
-            raise ResticError("restic forget failed: locked")
+        self.log.events.append(f"forget {self.name} {retention}")
+        self._maybe_fail("forget")
+
+    def prune(self) -> None:
+        self.log.events.append(f"prune {self.name}")
+        self._maybe_fail("prune")
+
+    def check(self, read_data_subset: str | None = None) -> None:
+        self.log.events.append(f"check {self.name} {read_data_subset}")
+        self._maybe_fail("check")
 
 
 def make_job(config: GlobalConfig, labels: Mapping[str, str]) -> Job:
@@ -63,14 +99,20 @@ def log() -> Log:
     return Log()
 
 
+class Setup:
+    def __init__(self, runner: JobRunner, job: Job, state: StateStore, cancel: threading.Event) -> None:
+        self.runner, self.job, self.state, self.cancel = runner, job, state, cancel
+
+    def run(self, only: str | None = None):  # noqa: ANN201
+        return self.runner.run(self.job, only=only)
+
+
 @pytest.fixture
-def runner_for(make_config: ConfigFactory, tmp_path: Path, log: Log):  # noqa: ANN201
-    def factory(
-        labels: Mapping[str, str], repo: FakeRepo | None = None, cancel: threading.Event | None = None
-    ) -> tuple[JobRunner, Job, StateStore, FakeRepo]:
-        config = make_config()
-        repo = repo or FakeRepo(log)
+def setup_for(make_config: ConfigFactory, tmp_path: Path, log: Log):  # noqa: ANN201
+    def factory(labels: Mapping[str, str], cancel: threading.Event | None = None) -> Setup:
+        config = make_config(YAML)
         state = StateStore(tmp_path / "state")
+        cancel = cancel or threading.Event()
 
         def in_container(
             container: str, argv: Sequence[str], *, user: str | None, env: Mapping[str, str], timeout: timedelta
@@ -81,215 +123,469 @@ def runner_for(make_config: ConfigFactory, tmp_path: Path, log: Log):  # noqa: A
             log.envs[command] = env
             return CommandResult(1 if command in log.failing else 0, "")
 
-        def repos(name: str, location: Location) -> FakeRepo:
-            del name, location
-            return repo
-
         runner = JobRunner(
-            config, state, in_container=in_container, cancel=cancel or threading.Event(), repo_factory=repos, environ={}
+            config,
+            state,
+            in_container=in_container,
+            cancel=cancel,
+            repo_factory=lambda name, location: FakeRepo(log, name, location),
+            environ={},
         )
-        return runner, make_job(config, labels), state, repo
+        return Setup(runner, make_job(config, labels), state, cancel)
 
     return factory
 
 
-def test_the_lifecycle_in_order(runner_for, log: Log) -> None:  # noqa: ANN001
-    runner, job, _, repo = runner_for(
-        {
-            "backup.pre": "p1\np2",
-            "backup.post": "q1",
-            "backup.final": "f1",
-            "backup.locations": "local",
-            "backup.exclude": "*.jar,!plugins/*.jar",
-        }
-    )
-
-    outcome = runner.run(job)
-
-    assert outcome.result == "success"
-    assert log.events == [
-        "exec p1",
-        "exec p2",
-        "ensure",
-        "backup",
-        "exec q1",
-        "forget shop-db daily=3,weekly=2",
-        "exec f1",
-    ]
-    paths, excludes, tags = repo.backups[0]
-    assert paths == ["/sources/uploads"]
-    assert excludes == ["*.jar", "!/sources/uploads/plugins/*.jar"]
-    assert tags == ["job:shop-db"]
-    assert outcome.snapshot_id == "snap1234abcd"
-    assert log.envs["f1"]["BACKUP_RESULT"] == "success"
-    assert log.envs["f1"]["BACKUP_SNAPSHOT_ID"] == "snap1234abcd"
-    assert "BACKUP_RESULT" not in log.envs["p1"]
+def hook_lines(log: Log) -> list[str]:
+    return [e for e in log.events if e.startswith("exec")]
 
 
-def test_failing_pre_aborts_but_post_and_final_still_run(runner_for, log: Log) -> None:  # noqa: ANN001
-    runner, job, _, _ = runner_for(
-        {"backup.locations": "local", "backup.pre": "p1\np2", "backup.post": "q1", "backup.final": "f1"}
-    )
-    log.failing = {"p1"}
+class TestSingleLocation:
+    """The lifecycle with one location, as before locations were several."""
 
-    outcome = runner.run(job)
+    def test_the_lifecycle_in_order(self, setup_for, log: Log) -> None:  # noqa: ANN001
+        s = setup_for(
+            {
+                "backup.pre": "p1\np2",
+                "backup.post": "q1",
+                "backup.final": "f1",
+                "backup.locations": "local",
+                "backup.exclude": "*.jar,!plugins/*.jar",
+            }
+        )
 
-    assert outcome.result == "failure"
-    assert log.events == ["exec p1", "exec q1", "exec f1"]
-    assert "pre command 'p1' failed" in (outcome.error or "")
-    assert log.envs["q1"]["BACKUP_RESULT"] == "failure"
-    assert "pre command" in log.envs["f1"]["BACKUP_ERROR"]
+        outcome = s.run()
 
+        assert outcome.result == "success"
+        assert log.events == [
+            "exec p1",
+            "exec p2",
+            "ensure local",
+            "backup local",
+            "exec q1",
+            "forget local daily=3",
+            "exec f1",
+        ]
+        paths, excludes, tags = log.backups["local"]
+        assert paths == ["/sources/uploads"]
+        assert excludes == ["*.jar", "!/sources/uploads/plugins/*.jar"]
+        assert tags == ["job:shop-db"]
+        assert outcome.snapshot_id == "snap-local"
+        assert log.envs["f1"]["BACKUP_RESULT"] == "success"
+        assert log.envs["f1"]["BACKUP_SNAPSHOT_ID"] == "snap-local"
+        assert "BACKUP_RESULT" not in log.envs["p1"]
 
-def test_backup_failure_runs_post_and_final_but_not_forget(runner_for, log: Log) -> None:  # noqa: ANN001
-    repo = FakeRepo(log, backup_error="restic backup failed: disk full")
-    runner, job, state, _ = runner_for(
-        {"backup.locations": "local", "backup.post": "q1", "backup.final": "[when=failure] f1\n[when=success] f2"}, repo
-    )
+    def test_failing_pre_aborts_but_post_and_final_still_run(self, setup_for, log: Log) -> None:  # noqa: ANN001
+        s = setup_for({"backup.locations": "local", "backup.pre": "p1\np2", "backup.post": "q1", "backup.final": "f1"})
+        log.failing = {"p1"}
 
-    outcome = runner.run(job)
+        outcome = s.run()
 
-    assert outcome.result == "failure"
-    assert log.events == ["ensure", "backup", "exec q1", "exec f1"]
-    saved = state.get("shop-db")
-    assert saved.last_result == "failure"
-    assert saved.last_error == "restic backup failed: disk full"
-    assert saved.last_success is None
+        assert outcome.result == "failure"
+        assert log.events == ["exec p1", "exec q1", "exec f1"]
+        assert "pre command 'p1' failed" in (outcome.error or "")
+        assert log.envs["q1"]["BACKUP_RESULT"] == "failure"
+        assert "pre command" in log.envs["f1"]["BACKUP_ERROR"]
 
+    def test_backup_failure_runs_post_and_final_but_not_forget(self, setup_for, log: Log) -> None:  # noqa: ANN001
+        s = setup_for(
+            {"backup.locations": "local", "backup.post": "q1", "backup.final": "[when=failure] f1\n[when=success] f2"}
+        )
+        log.failing = {"backup:local"}
 
-def test_post_when_sees_the_backup_but_final_sees_everything(runner_for, log: Log) -> None:  # noqa: ANN001
-    runner, job, _, _ = runner_for(
-        {
-            "backup.locations": "local",
-            "backup.post": "[when=success] on-success\n[when=failure] on-failure",
-            "backup.final": "[when=failure] f-failure\n[when=success] f-success",
-        },
-    )
-    log.failing = {"forget"}
+        outcome = s.run()
 
-    outcome = runner.run(job)
+        assert outcome.result == "failure"
+        assert log.events == ["ensure local", "backup local", "exec q1", "exec f1"]
+        saved = s.state.get("shop-db")
+        assert saved.last_result == "failure"
+        assert saved.last_error == "restic backup failed on local"
+        assert saved.last_success is None
 
-    # the backup worked, so post saw success. Forgetting failed afterwards, so final sees the failure
-    assert outcome.result == "failure"
-    assert [e for e in log.events if e.startswith("exec")] == ["exec on-success", "exec f-failure"]
+    def test_post_when_sees_the_backup_but_final_sees_everything(self, setup_for, log: Log) -> None:  # noqa: ANN001
+        s = setup_for(
+            {
+                "backup.locations": "local",
+                "backup.post": "[when=success] on-success\n[when=failure] on-failure",
+                "backup.final": "[when=failure] f-failure\n[when=success] f-success",
+            }
+        )
+        log.failing = {"forget:local"}
 
+        outcome = s.run()
 
-def test_failing_post_command_fails_the_run(runner_for, log: Log) -> None:  # noqa: ANN001
-    runner, job, state, _ = runner_for({"backup.locations": "local", "backup.post": "resume", "backup.final": "f"})
-    log.failing = {"resume"}
+        # the backup worked, so post saw success. Forgetting failed afterwards, so final sees the failure
+        assert outcome.result == "failure"
+        assert hook_lines(log) == ["exec on-success", "exec f-failure"]
 
-    outcome = runner.run(job)
+    def test_failing_post_command_fails_the_run_but_retention_still_applies(self, setup_for, log: Log) -> None:  # noqa: ANN001
+        s = setup_for({"backup.locations": "local", "backup.post": "resume", "backup.final": "f"})
+        log.failing = {"resume"}
 
-    assert outcome.result == "failure"
-    assert "forget" not in " ".join(log.events)
-    assert log.envs["f"]["BACKUP_RESULT"] == "failure"
-    assert state.get("shop-db").last_result == "failure"
+        outcome = s.run()
 
+        assert outcome.result == "failure"
+        assert "forget local daily=3" in log.events
+        assert log.envs["f"]["BACKUP_RESULT"] == "failure"
+        assert s.state.get("shop-db").last_result == "failure"
 
-def test_failing_final_command_only_warns(runner_for, log: Log) -> None:  # noqa: ANN001
-    runner, job, state, _ = runner_for({"backup.locations": "local", "backup.final": "notify"})
-    log.failing = {"notify"}
+    def test_failing_final_command_only_warns(self, setup_for, log: Log) -> None:  # noqa: ANN001
+        s = setup_for({"backup.locations": "local", "backup.final": "notify"})
+        log.failing = {"notify"}
 
-    outcome = runner.run(job)
+        outcome = s.run()
 
-    assert outcome.result == "warning"
-    assert state.get("shop-db").last_success is not None
+        assert outcome.result == "warning"
+        assert s.state.get("shop-db").last_success is not None
 
+    def test_incomplete_snapshot_is_a_warning(self, setup_for, log: Log) -> None:  # noqa: ANN001
+        s = setup_for({"backup.locations": "local", "backup.post": "[when=warning] w"})
+        log.incomplete = {"local"}
 
-def test_incomplete_snapshot_is_a_warning(runner_for, log: Log) -> None:  # noqa: ANN001
-    repo = FakeRepo(log, warning="at least one source file could not be read")
-    runner, job, _, _ = runner_for({"backup.locations": "local", "backup.post": "[when=warning] w"}, repo)
+        outcome = s.run()
 
-    outcome = runner.run(job)
+        assert outcome.result == "warning"
+        assert "exec w" in log.events
+        assert "forget local daily=3" in log.events
+        assert "incomplete" in (outcome.error or "")
 
-    assert outcome.result == "warning"
-    assert "exec w" in log.events
-    assert any(e.startswith("forget") for e in log.events)
-    assert "incomplete" in (outcome.error or "")
+    def test_interrupted_run_still_runs_post_and_final(self, setup_for, log: Log) -> None:  # noqa: ANN001
+        s = setup_for({"backup.locations": "local", "backup.post": "resume", "backup.final": "f"})
+        original = FakeRepo.backup_paths
 
+        def backup_then_interrupt(self: FakeRepo, paths: Sequence[str], excludes: Sequence[str], tags: Sequence[str]):  # noqa: ANN202
+            s.cancel.set()
+            log.failing.add(f"backup:{self.name}")
+            return original(self, paths, excludes, tags)
 
-def test_interrupted_run_still_runs_post_and_final(runner_for, log: Log) -> None:  # noqa: ANN001
-    cancel = threading.Event()
-    repo = FakeRepo(log, backup_error="restic backup failed: interrupted by signal")
+        FakeRepo.backup_paths = backup_then_interrupt  # pyright: ignore[reportAttributeAccessIssue]
+        try:
+            outcome = s.run()
+        finally:
+            FakeRepo.backup_paths = original
 
-    def interrupt() -> None:
+        assert outcome.result == "failure"
+        assert outcome.error == "interrupted"
+        assert log.events == ["ensure local", "backup local", "exec resume", "exec f"]
+
+    def test_cancelled_before_the_start_runs_nothing_but_the_end(self, setup_for, log: Log) -> None:  # noqa: ANN001
+        cancel = threading.Event()
         cancel.set()
+        s = setup_for({"backup.locations": "local", "backup.pre": "p", "backup.post": "q"}, cancel)
 
-    runner, job, _, _ = runner_for(
-        {"backup.locations": "local", "backup.post": "resume", "backup.final": "f"}, repo, cancel
-    )
-    original = repo.backup_paths
+        outcome = s.run()
 
-    def backup_then_interrupt(paths: Sequence[str], excludes: Sequence[str], tags: Sequence[str]) -> BackupOutcome:
-        interrupt()
-        return original(paths, excludes, tags)
+        assert outcome.result == "failure"
+        assert log.events == ["exec q"]
 
-    repo.backup_paths = backup_then_interrupt  # pyright: ignore[reportAttributeAccessIssue]
+    def test_dump_and_stop_jobs_fail_clearly_for_now(self, setup_for, log: Log) -> None:  # noqa: ANN001
+        s = setup_for({"backup.locations": "local", "backup.stop": "true", "backup.pre": "p"})
 
-    outcome = runner.run(job)
+        outcome = s.run()
 
-    assert outcome.result == "failure"
-    assert outcome.error == "interrupted"
-    assert log.events == ["ensure", "backup", "exec resume", "exec f"]
+        assert outcome.result == "failure"
+        assert "can't be run yet" in (outcome.error or "")
+        assert log.events == []
 
+    def test_a_job_with_problems_does_not_run(self, setup_for, log: Log, make_config: ConfigFactory) -> None:  # noqa: ANN001
+        s = setup_for({})
+        target = Target("t", "x", {"backup.enable": "true", "backup.nope": "1"}, True, ())
+        [broken] = build_jobs(make_config(YAML), [target], OWN, None, lambda _: None)
 
-def test_cancelled_before_the_start_runs_nothing_but_the_end(runner_for, log: Log) -> None:  # noqa: ANN001
-    cancel = threading.Event()
-    cancel.set()
-    runner, job, _, _ = runner_for({"backup.locations": "local", "backup.pre": "p", "backup.post": "q"}, cancel=cancel)
+        outcome = s.runner.run(broken)
 
-    outcome = runner.run(job)
+        assert outcome.result == "failure"
+        assert "has problems" in (outcome.error or "")
+        assert log.events == []
 
-    assert outcome.result == "failure"
-    assert log.events == ["exec q"]
+    def test_state_is_recorded(self, setup_for) -> None:  # noqa: ANN001
+        s = setup_for({"backup.locations": "local"})
 
+        s.run()
 
-def test_only_the_primary_location_is_used_for_now(runner_for, log: Log) -> None:  # noqa: ANN001
-    runner, job, _, repo = runner_for({})
-
-    outcome = runner.run(job)
-
-    assert outcome.result == "success"
-    assert len(repo.backups) == 1
-
-
-def test_forget_uses_the_retention_of_the_primary(runner_for, log: Log) -> None:  # noqa: ANN001
-    runner, job, _, _ = runner_for({"backup.locations": "s3,local", "backup.retention.s3": "last=5"})
-
-    runner.run(job)
-
-    assert "forget shop-db last=5" in log.events
+        saved = s.state.get("shop-db")
+        assert saved.last_result == "success"
+        assert saved.last_snapshot == "snap-local"
+        assert saved.last_added == 1024
+        assert saved.last_success == saved.last_finished
+        assert saved.locations["local"].last_result == "success"
 
 
-def test_dump_and_stop_jobs_fail_clearly_for_now(runner_for, log: Log) -> None:  # noqa: ANN001
-    runner, job, _, _ = runner_for({"backup.locations": "local", "backup.stop": "true", "backup.pre": "p"})
+class TestSeveralLocations:
+    def test_snapshots_inside_the_window_copies_after_it(self, setup_for, log: Log) -> None:  # noqa: ANN001
+        s = setup_for({"backup.pre": "p", "backup.post": "q", "backup.final": "f"})
 
-    outcome = runner.run(job)
+        outcome = s.run()
 
-    assert outcome.result == "failure"
-    assert "can't be run yet" in (outcome.error or "")
-    assert log.events == []
+        assert outcome.result == "success"
+        assert log.events == [
+            "exec p",
+            "ensure local",
+            "backup local",
+            "ensure direct1",
+            "backup direct1",
+            "exec q",
+            "ensure copy1 from local",
+            "copy copy1 <- local shop-db",
+            "forget local daily=3",
+            "forget direct1 daily=3",
+            "forget copy1 daily=7",
+            "exec f",
+        ]
+        assert [(o.name, o.result) for o in outcome.locations] == [
+            ("local", "success"),
+            ("direct1", "success"),
+            ("copy1", "success"),
+        ]
+
+    def test_retention_is_per_location(self, setup_for, log: Log) -> None:  # noqa: ANN001
+        s = setup_for({"backup.retention.local": "last=5", "backup.retention": "daily=1"})
+
+        s.run()
+
+        # the label for one location wins there, the location's own retention beats the job-wide label
+        assert "forget local last=5" in log.events
+        assert "forget copy1 daily=7" in log.events
+        assert "forget direct1 daily=1" in log.events
+
+    def test_a_failed_copy_fails_the_run_by_default(self, setup_for, log: Log) -> None:  # noqa: ANN001
+        s = setup_for({"backup.final": "[when=failure] on-failure"})
+        log.failing = {"copy:copy1"}
+
+        outcome = s.run()
+
+        assert outcome.result == "failure"
+        assert "copy1: restic copy failed on copy1" in (outcome.error or "")
+        assert "exec on-failure" in log.events
+        # what was saved is still kept in shape
+        assert "forget local daily=3" in log.events
+        assert "forget copy1 daily=7" not in log.events
+
+    def test_a_failed_location_with_on_error_warn_only_warns(self, setup_for, log: Log) -> None:  # noqa: ANN001
+        s = setup_for(
+            {"backup.locations": "local,direct1,copy2", "backup.final": "[when=failure] bad\n[when=warning] soft"}
+        )
+        log.failing = {"backup:direct1", "copy:copy2"}
+
+        outcome = s.run()
+
+        assert outcome.result == "warning"
+        assert hook_lines(log) == ["exec soft"]
+        by_name = {o.name: o for o in outcome.locations}
+        assert by_name["direct1"].result == "warning"
+        assert not by_name["direct1"].saved
+        assert by_name["local"].saved
+        state = s.state.get("shop-db")
+        assert state.last_result == "warning"
+        assert state.last_success is not None
+        assert state.locations["direct1"].last_result == "warning"
+        assert state.locations["direct1"].last_success is None
+        assert state.locations["local"].last_success is not None
+
+    def test_on_error_can_be_set_per_job(self, setup_for, log: Log) -> None:  # noqa: ANN001
+        s = setup_for({"backup.on-error.copy1": "warn"})
+        log.failing = {"copy:copy1"}
+
+        assert s.run().result == "warning"
+
+    def test_a_failed_direct_location_does_not_stop_the_others(self, setup_for, log: Log) -> None:  # noqa: ANN001
+        s = setup_for({})
+        log.failing = {"backup:local"}
+
+        outcome = s.run()
+
+        assert outcome.result == "failure"
+        assert "backup direct1" in log.events
+        assert "forget direct1 daily=3" in log.events
+        # without a snapshot of the primary there is nothing to copy
+        assert not any(e.startswith("copy") for e in log.events)
+
+    def test_a_failing_primary_is_never_a_warning(self, setup_for, log: Log) -> None:  # noqa: ANN001
+        s = setup_for({"backup.locations": "direct1,local", "backup.on-error.direct1": "warn"})
+        log.failing = {"backup:direct1"}
+
+        assert s.run().result == "failure"
+
+    def test_the_primary_decides_what_is_copied(self, setup_for, log: Log) -> None:  # noqa: ANN001
+        s = setup_for({"backup.locations": "direct1,copy1", "backup.mode.copy1": "copy"})
+
+        s.run()
+
+        assert "copy copy1 <- direct1 shop-db" in log.events
+
+    def test_mode_can_be_changed_per_job(self, setup_for, log: Log) -> None:  # noqa: ANN001
+        s = setup_for({"backup.locations": "local,copy1", "backup.mode.copy1": "direct"})
+
+        s.run()
+
+        assert "backup copy1" in log.events
+        assert not any(e.startswith("copy ") for e in log.events)
+
+    def test_locations_with_a_schedule_of_their_own_are_left_out(self, setup_for, log: Log) -> None:  # noqa: ANN001
+        s = setup_for({"backup.locations": "local,late,latecopy"})
+
+        s.run()
+
+        assert log.events == ["ensure local", "backup local", "forget local daily=3"]
+
+    def test_copy_only_run(self, setup_for, log: Log) -> None:  # noqa: ANN001
+        s = setup_for(
+            {"backup.locations": "local,latecopy", "backup.pre": "p", "backup.post": "q", "backup.final": "f"}
+        )
+
+        outcome = s.run(only="latecopy")
+
+        assert outcome.result == "success"
+        # no hooks, nothing is read from the container, nothing is saved to the primary
+        assert log.events == ["ensure latecopy from local", "copy latecopy <- local shop-db", "forget latecopy daily=3"]
+        assert outcome.partial
+
+    def test_direct_run_of_one_location_has_the_hooks(self, setup_for, log: Log) -> None:  # noqa: ANN001
+        s = setup_for({"backup.locations": "local,late", "backup.pre": "p", "backup.post": "q", "backup.final": "f"})
+
+        outcome = s.run(only="late")
+
+        assert outcome.result == "success"
+        assert log.events == ["exec p", "ensure late", "backup late", "exec q", "forget late daily=3", "exec f"]
+
+    def test_partial_runs_leave_the_state_of_the_job_alone(self, setup_for, log: Log) -> None:  # noqa: ANN001
+        s = setup_for({"backup.locations": "local,latecopy"})
+        s.run()
+        before = s.state.get("shop-db")
+
+        log.failing = {"copy:latecopy"}
+        outcome = s.run(only="latecopy")
+
+        after = s.state.get("shop-db")
+        assert outcome.result == "failure"
+        assert after.last_result == "success"
+        assert after.last_finished == before.last_finished
+        assert after.locations["latecopy"].last_result == "failure"
+        assert after.locations["latecopy"].last_error == "restic copy failed on latecopy"
+        assert after.locations["local"].last_result == "success"
+
+    def test_only_has_to_name_a_location_of_the_job(self, setup_for, log: Log) -> None:  # noqa: ANN001
+        s = setup_for({"backup.locations": "local"})
+
+        outcome = s.run(only="late")
+
+        assert outcome.result == "failure"
+        assert "'late' is not one of the locations of this job" in (outcome.error or "")
+        assert log.events == []
+
+    def test_locations_are_locked_for_the_run(self, setup_for, log: Log, tmp_path: Path) -> None:  # noqa: ANN001
+        s = setup_for({"backup.locations": "local,latecopy"})
+        locks = LocationLocks()
+        s.runner._locks = locks
+        seen: list[bool] = []
+        original = FakeRepo.copy_from
+
+        def spy(self: FakeRepo, source: Repo, job: str) -> None:
+            # while the run is going, prune of a location it uses has to wait
+            done = threading.Event()
+
+            def try_prune() -> None:
+                with locks.exclusive("local", threading.Event()):
+                    done.set()
+
+            thread = threading.Thread(target=try_prune, daemon=True)
+            thread.start()
+            seen.append(done.wait(0.3))
+            original(self, source, job)
+
+        FakeRepo.copy_from = spy  # pyright: ignore[reportAttributeAccessIssue]
+        try:
+            s.run(only="latecopy")
+        finally:
+            FakeRepo.copy_from = original
+
+        assert seen == [False]
 
 
-def test_a_job_with_problems_does_not_run(runner_for, log: Log, make_config: ConfigFactory) -> None:  # noqa: ANN001
-    runner, _, _, _ = runner_for({})
-    target = Target("t", "x", {"backup.enable": "true", "backup.nope": "1"}, True, ())
-    [broken] = build_jobs(make_config(), [target], OWN, None, lambda _: None)
+class TestPlan:
+    def locations(self, make_config: ConfigFactory, labels: Mapping[str, str]) -> tuple[JobLocation, ...]:
+        job = make_job(make_config(YAML), labels)
+        assert job.settings
+        return job.settings.locations
 
-    outcome: RunOutcome = runner.run(broken)
+    def test_main_plan(self, make_config: ConfigFactory) -> None:
+        plan = make_plan(self.locations(make_config, {}), None)
 
-    assert outcome.result == "failure"
-    assert "has problems" in (outcome.error or "")
-    assert log.events == []
+        assert [loc.name for loc in plan.direct] == ["local", "direct1"]
+        assert [loc.name for loc in plan.copies] == ["copy1"]
+        assert plan.hooks
+
+    def test_primary_with_a_schedule_is_still_on_the_job_schedule(self, make_config: ConfigFactory) -> None:
+        plan = make_plan(self.locations(make_config, {"backup.locations": "late,local"}), None)
+
+        assert [loc.name for loc in plan.direct] == ["late"]
+        assert [loc.name for loc in plan.copies] == ["local"]
+
+    def test_only_the_primary(self, make_config: ConfigFactory) -> None:
+        plan = make_plan(self.locations(make_config, {}), "local")
+
+        assert [loc.name for loc in plan.direct] == ["local"]
+        assert plan.copies == ()
+        assert plan.hooks
 
 
-def test_state_is_recorded(runner_for) -> None:  # noqa: ANN001
-    runner, job, state, _ = runner_for({"backup.locations": "local"})
+class TestMaintenance:
+    def test_prune_and_check(self, setup_for, log: Log) -> None:  # noqa: ANN001
+        s = setup_for({})
 
-    runner.run(job)
+        prune = s.runner.maintain("prune", "local")
+        check = s.runner.maintain("check", "copy1")
 
-    saved = state.get("shop-db")
-    assert saved.last_result == "success"
-    assert saved.last_snapshot == "snap1234abcd"
-    assert saved.last_added == 1024
-    assert saved.last_success == saved.last_finished
+        assert (prune.result, check.result) == ("success", "success")
+        assert log.events == ["prune local", "check copy1 None"]
+        parts = s.state.get_maintenance("local")
+        assert parts["prune"].last_result == "success"
+        assert parts["prune"].last_success is not None
+
+    def test_check_reads_the_subset_of_the_location(self, make_config: ConfigFactory, tmp_path: Path, log: Log) -> None:
+        config = make_config("locations:\n  a:\n    repository: /r\n    password: x\n    check_read_data_subset: 10%\n")
+        runner = JobRunner(
+            config,
+            StateStore(tmp_path),
+            in_container=lambda *a, **k: CommandResult(0),  # pyright: ignore[reportUnknownLambdaType]
+            cancel=threading.Event(),
+            repo_factory=lambda name, location: FakeRepo(log, name, location),
+        )
+
+        runner.maintain("check", "a")
+
+        assert log.events == ["check a 10%"]
+
+    def test_failure_is_recorded(self, setup_for, log: Log) -> None:  # noqa: ANN001
+        s = setup_for({})
+        log.failing = {"check:local"}
+
+        outcome = s.runner.maintain("check", "local")
+
+        assert outcome.result == "failure"
+        assert outcome.error == "restic check failed on local"
+        part = s.state.get_maintenance("local")["check"]
+        assert part.last_result == "failure"
+        assert part.last_success is None
+
+    def test_a_repository_that_does_not_exist_yet_is_skipped(self, setup_for, log: Log) -> None:  # noqa: ANN001
+        s = setup_for({})
+        log.missing = {"copy1"}
+
+        outcome = s.runner.maintain("prune", "copy1")
+
+        assert outcome.result == "success"
+        assert log.events == []
+        assert s.state.get_maintenance("copy1") == {}
+
+    def test_waits_for_running_jobs(self, setup_for, log: Log) -> None:  # noqa: ANN001
+        s = setup_for({})
+        locks = s.runner._locks
+        finished = threading.Event()
+
+        with locks.shared(["copy1"], None):
+            thread = threading.Thread(target=lambda: (s.runner.maintain("prune", "copy1"), finished.set()), daemon=True)
+            thread.start()
+            assert not finished.wait(0.3)
+        assert finished.wait(5)
+        assert log.events == ["prune copy1"]

@@ -7,9 +7,10 @@ import re
 import signal
 import subprocess
 import threading
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
 from backup.config.model import Location
 from backup.config.types import Retention
@@ -21,6 +22,13 @@ log = logging.getLogger("backup")
 HOST = "backup"
 EXIT_INCOMPLETE = 3
 EXIT_NO_REPOSITORY = 10
+# restic retries an unreachable backend for about 15 minutes. That is right in the middle of a long backup, but a quick
+# look at whether the repository is there (the first thing every run does) shouldn't hold up hooks and the other
+# locations for that long.
+PROBE_TIMEOUT = 60.0
+# S3 backends treat a missing bucket as an error to retry, so restic never says "no repository" for it. `init` creates
+# the bucket, so this means the same as exit code 10.
+_NO_BUCKET = "bucket does not exist"
 _PASSTHROUGH = ("PATH", "HOME", "TMPDIR", "TZ", "LANG", "SSL_CERT_FILE", "SSL_CERT_DIR", "RESTIC_CACHE_DIR")
 _GLOB = re.compile(r"([*?\[\]\\])")
 
@@ -44,6 +52,37 @@ def restic_env(location: Location, environ: Mapping[str, str] | None = None) -> 
     elif location.password:
         env["RESTIC_PASSWORD"] = location.password
     return env
+
+
+_PASSWORD_VARIABLES = {
+    "RESTIC_PASSWORD": "RESTIC_FROM_PASSWORD",
+    "RESTIC_PASSWORD_FILE": "RESTIC_FROM_PASSWORD_FILE",
+    "RESTIC_PASSWORD_COMMAND": "RESTIC_FROM_PASSWORD_COMMAND",
+}
+
+
+def source_env(location: Location) -> dict[str, str]:
+    """What restic needs to read a repository as the source of `copy` (or of `init --copy-chunker-params`): the
+    repository and its password as the `RESTIC_FROM_*` variables, plus its backend credentials, which restic has no
+    separate variables for."""
+    env = {_PASSWORD_VARIABLES.get(key, key): value for key, value in location.env.items()}
+    env["RESTIC_FROM_REPOSITORY"] = location.repository
+    if location.password_file:
+        env["RESTIC_FROM_PASSWORD_FILE"] = location.password_file
+    elif location.password:
+        env["RESTIC_FROM_PASSWORD"] = location.password
+    return env
+
+
+def copy_conflicts(source: Location, destination: Location) -> list[str]:
+    """The variables that both locations set to different values. restic copy reads both repositories with one set of
+    backend credentials, so these can't work together (two S3 buckets with different keys, for example)."""
+
+    def backend(location: Location) -> dict[str, str]:
+        return {k: v for k, v in location.env.items() if not k.startswith("RESTIC_PASSWORD")}
+
+    one, other = backend(source), backend(destination)
+    return sorted(key for key in one.keys() & other.keys() if one[key] != other[key])
 
 
 def translate_excludes(patterns: Sequence[str], roots: Sequence[str]) -> list[str]:
@@ -78,11 +117,20 @@ class BackupOutcome:
 @dataclass
 class _Completed:
     code: int
+    timed_out: bool = False
+    # Stopped on purpose because its output said what we wanted to know
+    stopped: bool = False
     stdout: list[str] = field(default_factory=lambda: [])
     stderr: str = ""
 
 
-def _run(args: Sequence[str], env: Mapping[str, str], cancel: threading.Event | None) -> _Completed:
+def _run(
+    args: Sequence[str],
+    env: Mapping[str, str],
+    cancel: threading.Event | None,
+    timeout: float | None = None,
+    stop_on: str | None = None,
+) -> _Completed:
     try:
         process = subprocess.Popen(  # noqa: S603
             ["restic", *args],  # noqa: S607
@@ -108,19 +156,29 @@ def _run(args: Sequence[str], env: Mapping[str, str], cancel: threading.Event | 
 
     def read_stderr() -> None:
         assert process.stderr is not None
-        done.stderr = process.stderr.read()
+        lines: list[str] = []
+        for line in process.stderr:
+            lines.append(line)
+            done.stderr = "".join(lines)
+            if stop_on and stop_on in line.lower() and not done.stopped:
+                done.stopped = True
+                process.send_signal(signal.SIGINT)
 
     readers = [threading.Thread(target=read_stdout, daemon=True), threading.Thread(target=read_stderr, daemon=True)]
     for reader in readers:
         reader.start()
     interrupted = False
+    deadline = time.monotonic() + timeout if timeout is not None else None
     while True:
         try:
             done.code = process.wait(timeout=0.2)
             break
         except subprocess.TimeoutExpired:
-            if cancel is not None and cancel.is_set() and not interrupted:
+            cancelled = cancel is not None and cancel.is_set()
+            expired = deadline is not None and time.monotonic() > deadline
+            if (cancelled or expired) and not interrupted:
                 interrupted = True
+                done.timed_out = expired and not cancelled
                 # Like Ctrl-C: restic stops cleanly and removes its lock
                 process.send_signal(signal.SIGINT)
     for reader in readers:
@@ -141,6 +199,11 @@ def _messages(lines: Sequence[str]) -> list[dict[str, Any]]:
     return messages
 
 
+def _last_line(done: _Completed) -> str:
+    lines = [line for line in done.stderr.strip().splitlines() if line.strip()]
+    return lines[-1][:300] if lines else "no message"
+
+
 def _problem(done: _Completed) -> str:
     """What restic complained about, from its JSON errors or plain stderr."""
     found: list[str] = []
@@ -155,26 +218,63 @@ def _problem(done: _Completed) -> str:
     return text if len(text) < 800 else text[:800] + "..."
 
 
+class Repo(Protocol):
+    """What a run needs from a location. `Repository` is the real one, tests bring their own."""
+
+    name: str
+    location: Location
+
+    def exists(self) -> bool: ...
+    def ensure(self, copy_from: "Repo | None" = None) -> None: ...
+    def backup_paths(self, paths: Sequence[str], excludes: Sequence[str], tags: Sequence[str]) -> BackupOutcome: ...
+    def copy_from(self, source: "Repo", job: str) -> None: ...
+    def forget(self, job: str, retention: Retention) -> None: ...
+    def prune(self) -> None: ...
+    def check(self, read_data_subset: str | None = None) -> None: ...
+
+
 class Repository:
     """One location, for one process. All restic calls of a run go through it."""
 
     def __init__(self, name: str, location: Location, cancel: threading.Event | None = None) -> None:
         self.name = name
+        self.location = location
         self._env = restic_env(location)
         self._cancel = cancel
 
-    def _call(self, *args: str) -> _Completed:
-        return _run(args, self._env, self._cancel)
+    def _call(
+        self,
+        *args: str,
+        extra_env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+        stop_on: str | None = None,
+    ) -> _Completed:
+        return _run(args, {**self._env, **(extra_env or {})}, self._cancel, timeout, stop_on)
 
-    def ensure(self) -> None:
-        """Create the repository on first use."""
-        done = self._call("cat", "config", "--quiet")
+    def exists(self) -> bool:
+        done = self._call("cat", "config", "--quiet", timeout=PROBE_TIMEOUT, stop_on=_NO_BUCKET)
         if done.code == 0:
+            return True
+        if done.stopped:
+            return False
+        if done.timed_out:
+            raise ResticError(
+                f"can't reach the repository of {self.name}: no answer within {PROBE_TIMEOUT:g}s ({_last_line(done)})"
+            )
+        if done.code == EXIT_NO_REPOSITORY:
+            return False
+        raise ResticError(f"can't open the repository of {self.name}: {_problem(done)}")
+
+    def ensure(self, copy_from: Repo | None = None) -> None:
+        """Create the repository on first use. As the target of copies it gets the chunker parameters of the source,
+        so both deduplicate the same way."""
+        if self.exists():
             return
-        if done.code != EXIT_NO_REPOSITORY:
-            raise ResticError(f"can't open the repository of {self.name}: {_problem(done)}")
         log.info("Creating the repository of %s", self.name)
-        init = self._call("init", "--quiet")
+        if copy_from is None:
+            init = self._call("init", "--quiet")
+        else:
+            init = self._call("init", "--quiet", "--copy-chunker-params", extra_env=source_env(copy_from.location))
         if init.code != 0:
             raise ResticError(f"can't create the repository of {self.name}: {_problem(init)}")
 
@@ -200,6 +300,18 @@ class Repository:
             return BackupOutcome(outcome.snapshot_id, outcome.data_added, _problem(done))
         raise ResticError(f"restic {what} failed: {_problem(done)}")
 
+    def copy_from(self, source: Repo, job: str) -> None:
+        """Copy the snapshots of a job that this repository doesn't have yet. After a failed copy the next one catches
+        up, because every missing snapshot is copied."""
+        conflicts = copy_conflicts(source.location, self.location)
+        if conflicts:
+            raise ResticError(
+                f"can't copy from {source.name} to {self.name}: both set {', '.join(conflicts)} to different values"
+            )
+        done = self._call("copy", "--tag", job_tag(job), extra_env=source_env(source.location))
+        if done.code != 0:
+            raise ResticError(f"restic copy from {source.name} failed: {_problem(done)}")
+
     def forget(self, job: str, retention: Retention) -> None:
         """Apply the retention of this job here. Grouping by tags keeps jobs from touching each other's snapshots."""
         if retention.is_empty:
@@ -207,3 +319,16 @@ class Repository:
         done = self._call("forget", "--tag", job_tag(job), "--group-by", "tags", *retention.restic_args(), "--quiet")
         if done.code != 0:
             raise ResticError(f"restic forget failed: {_problem(done)}")
+
+    def prune(self) -> None:
+        done = self._call("prune", "--quiet")
+        if done.code != 0:
+            raise ResticError(f"restic prune failed: {_problem(done)}")
+
+    def check(self, read_data_subset: str | None = None) -> None:
+        args = ["check", "--quiet"]
+        if read_data_subset:
+            args.append(f"--read-data-subset={read_data_subset}")
+        done = self._call(*args)
+        if done.code != 0:
+            raise ResticError(f"restic check failed: {_problem(done)}")

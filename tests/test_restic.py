@@ -8,7 +8,15 @@ import pytest
 
 from backup.config.model import Location
 from backup.config.types import Retention
-from backup.restic import Repository, ResticError, job_tag, restic_env, translate_excludes
+from backup.restic import (
+    Repository,
+    ResticError,
+    copy_conflicts,
+    job_tag,
+    restic_env,
+    source_env,
+    translate_excludes,
+)
 
 
 class TestTranslateExcludes:
@@ -71,8 +79,8 @@ class TestWithRestic:
         return Repository("local", location, threading.Event())
 
     def snapshots(self, tmp_path: Path) -> list[dict[str, object]]:
-        out = subprocess.run(  # noqa: S603
-            ["restic", "-r", str(tmp_path / "repo"), "--password-file", str(tmp_path / "pw"), "snapshots", "--json"],  # noqa: S607
+        out = subprocess.run(
+            ["restic", "-r", str(tmp_path / "repo"), "--password-file", str(tmp_path / "pw"), "snapshots", "--json"],
             capture_output=True,
             text=True,
             check=True,
@@ -80,8 +88,8 @@ class TestWithRestic:
         return json.loads(out.stdout)
 
     def files(self, tmp_path: Path, snapshot: str) -> set[str]:
-        out = subprocess.run(  # noqa: S603
-            ["restic", "-r", str(tmp_path / "repo"), "--password-file", str(tmp_path / "pw"), "ls", snapshot, "--json"],  # noqa: S607
+        out = subprocess.run(
+            ["restic", "-r", str(tmp_path / "repo"), "--password-file", str(tmp_path / "pw"), "ls", snapshot, "--json"],
             capture_output=True,
             text=True,
             check=True,
@@ -153,3 +161,111 @@ class TestWithRestic:
 
         with pytest.raises(ResticError, match="restic backup failed"):
             repo.backup_paths([str(tmp_path / "nope")], [], [])
+
+
+class TestCopy:
+    def location(self, repository: str = "s3:https://x/b", **kwargs: object) -> Location:
+        return Location.model_validate({"repository": repository, **kwargs})
+
+    def test_source_env(self) -> None:
+        env = source_env(
+            self.location(password_file="/pw", env={"AWS_ACCESS_KEY_ID": "k", "RESTIC_PASSWORD_COMMAND": "pass x"})
+        )
+
+        assert env == {
+            "AWS_ACCESS_KEY_ID": "k",
+            "RESTIC_FROM_PASSWORD_COMMAND": "pass x",
+            "RESTIC_FROM_REPOSITORY": "s3:https://x/b",
+            "RESTIC_FROM_PASSWORD_FILE": "/pw",
+        }
+        assert source_env(self.location(password="pw"))["RESTIC_FROM_PASSWORD"] == "pw"
+
+    def test_conflicts(self) -> None:
+        one = self.location(env={"AWS_ACCESS_KEY_ID": "a", "AWS_REGION": "x", "RESTIC_PASSWORD": "p1"})
+        other = self.location(env={"AWS_ACCESS_KEY_ID": "b", "AWS_REGION": "x", "RESTIC_PASSWORD": "p2"})
+
+        assert copy_conflicts(one, other) == ["AWS_ACCESS_KEY_ID"]
+        assert copy_conflicts(one, self.location()) == []
+        assert copy_conflicts(self.location(), self.location(password="x")) == []
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("restic") is None, reason="restic isn't installed")
+class TestCopyWithRestic:
+    def repo(self, tmp_path: Path, name: str, password: str) -> Repository:
+        (tmp_path / f"{name}.pw").write_text(password, encoding="utf-8")
+        location = Location(repository=str(tmp_path / name), password_file=str(tmp_path / f"{name}.pw"))
+        return Repository(name, location, threading.Event())
+
+    def test_copy_catches_up_and_only_takes_the_job(self, tmp_path: Path) -> None:
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "f").write_text("data", encoding="utf-8")
+        primary, secondary = self.repo(tmp_path, "primary", "one"), self.repo(tmp_path, "secondary", "two")
+        primary.ensure()
+        secondary.ensure(copy_from=primary)
+        primary.backup_paths([str(tmp_path / "src")], [], [job_tag("mine")])
+        primary.backup_paths([str(tmp_path / "src")], [], [job_tag("mine")])
+        primary.backup_paths([str(tmp_path / "src")], [], [job_tag("other")])
+
+        secondary.copy_from(primary, "mine")
+        primary.backup_paths([str(tmp_path / "src")], [], [job_tag("mine")])
+        secondary.copy_from(primary, "mine")
+        secondary.copy_from(primary, "mine")
+
+        out = subprocess.run(
+            [
+                "restic",
+                "-r",
+                str(tmp_path / "secondary"),
+                "--password-file",
+                str(tmp_path / "secondary.pw"),
+                "snapshots",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        snapshots = json.loads(out.stdout)
+        assert sorted(str(s["tags"]) for s in snapshots) == ["['job:mine']"] * 3
+        assert {s["hostname"] for s in snapshots} == {"backup"}
+
+    def test_the_target_gets_the_chunker_parameters(self, tmp_path: Path) -> None:
+        primary, secondary = self.repo(tmp_path, "primary", "one"), self.repo(tmp_path, "secondary", "two")
+        primary.ensure()
+        secondary.ensure(copy_from=primary)
+
+        def polynomial(name: str) -> str:
+            out = subprocess.run(
+                [
+                    "restic",
+                    "-r",
+                    str(tmp_path / name),
+                    "--password-file",
+                    str(tmp_path / f"{name}.pw"),
+                    "cat",
+                    "config",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return json.loads(out.stdout)["chunker_polynomial"]
+
+        assert polynomial("primary") == polynomial("secondary")
+
+    def test_prune_check_and_exists(self, tmp_path: Path) -> None:
+        repo = self.repo(tmp_path, "r", "pw")
+        assert not repo.exists()
+        repo.ensure()
+
+        assert repo.exists()
+        repo.prune()
+        repo.check("100%")
+
+    def test_a_missing_source_is_an_error(self, tmp_path: Path) -> None:
+        primary, secondary = self.repo(tmp_path, "primary", "one"), self.repo(tmp_path, "secondary", "two")
+        secondary.ensure()
+
+        with pytest.raises(ResticError, match="restic copy from primary failed"):
+            secondary.copy_from(primary, "mine")

@@ -1,4 +1,9 @@
-"""One run of a job: pre hooks, backup, post hooks, forget, final hooks.
+"""One run of a job, and the maintenance of a location.
+
+A run goes through: pre hooks, a snapshot to the primary location and to every `direct` location, post hooks, copies to
+the `copy` locations, `restic forget` on each location, final hooks. A location with a schedule of its own is served
+separately: in `copy` mode by a copy-only run (no hooks, nothing is read from the container), in `direct` mode by a full
+run to that location alone.
 
 The core of this module doesn't know Docker. Commands in containers come in as a `ContainerExec`, repositories through
 a factory.
@@ -11,27 +16,39 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Protocol
+from typing import Literal
 
 from backup.commands import CommandResult, ContainerExec, run_local
 from backup.config.model import GlobalConfig, Location
-from backup.config.types import Retention
+from backup.config.resolve import JobLocation
 from backup.errors import ConfigError
 from backup.hooks import Hook, HookContext, Phase, Result, parse_hooks, run_phase
 from backup.jobs import Job
-from backup.restic import BackupOutcome, Repository, ResticError, job_tag, translate_excludes
-from backup.state import StateStore
+from backup.locks import LocationLocks
+from backup.restic import BackupOutcome, Repo, Repository, ResticError, job_tag, translate_excludes
+from backup.state import PartState, StateStore
 
 log = logging.getLogger("backup")
 
-
-class Repo(Protocol):
-    def ensure(self) -> None: ...
-    def backup_paths(self, paths: Sequence[str], excludes: Sequence[str], tags: Sequence[str]) -> BackupOutcome: ...
-    def forget(self, job: str, retention: Retention) -> None: ...
+_SEVERITY: dict[Result, int] = {"success": 0, "warning": 1, "failure": 2}
 
 
 RepoFactory = Callable[[str, Location], Repo]
+
+
+def worse(a: Result, b: Result) -> Result:
+    return a if _SEVERITY[a] >= _SEVERITY[b] else b
+
+
+@dataclass(frozen=True)
+class LocationOutcome:
+    name: str
+    # With `on_error: warn`, a location that failed only warns
+    result: Result
+    # Whether the data is there now: a warning can be a failure that didn't count
+    saved: bool
+    error: str | None = None
+    snapshot_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -43,14 +60,111 @@ class RunOutcome:
     errors: tuple[str, ...] = ()
     snapshot_id: str | None = None
     data_added: int | None = None
+    locations: tuple[LocationOutcome, ...] = ()
+    # Whether this was a full run of the job, or only the part for one location
+    partial: bool = False
 
     @property
     def error(self) -> str | None:
         return "; ".join(self.errors) or None
 
 
+@dataclass(frozen=True)
+class MaintenanceOutcome:
+    kind: str
+    location: str
+    result: Result
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class RunPlan:
+    primary: JobLocation
+    # Where a snapshot is taken, inside the window of the hooks
+    direct: tuple[JobLocation, ...]
+    # Where the snapshot of the primary is copied to, after the post hooks
+    copies: tuple[JobLocation, ...]
+    hooks: bool
+
+    @property
+    def locations(self) -> tuple[JobLocation, ...]:
+        return (*self.direct, *self.copies)
+
+
+def make_plan(locations: Sequence[JobLocation], only: str | None) -> RunPlan:
+    """What a run does. `only` limits it to one location, like the schedule of a location of its own does."""
+    primary, others = locations[0], locations[1:]
+    if only is None:
+        return RunPlan(
+            primary,
+            (primary, *(loc for loc in others if loc.mode.value == "direct" and loc.own_schedule is None)),
+            tuple(loc for loc in others if loc.mode.value == "copy" and loc.own_schedule is None),
+            hooks=True,
+        )
+    target = next((loc for loc in locations if loc.name == only), None)
+    if target is None:
+        raise ValueError(
+            f"{only!r} is not one of the locations of this job ({', '.join(loc.name for loc in locations)})"
+        )
+    if target.mode.value == "copy" and not target.primary:
+        return RunPlan(primary, (), (target,), hooks=False)
+    return RunPlan(primary, (target,), (), hooks=True)
+
+
 def _local(argv: Sequence[str], env: Mapping[str, str], timeout: timedelta, user: str | None) -> CommandResult:
     return run_local(argv, env=env, timeout=timeout, user=user)
+
+
+class _Progress:
+    """What the locations of a run have done so far."""
+
+    def __init__(self, job: str, plan: RunPlan) -> None:
+        self.job = job
+        self.plan = plan
+        self.results: dict[str, LocationOutcome] = {}
+        self.snapshots: dict[str, BackupOutcome] = {}
+        self.hook_errors: list[str] = []
+
+    def done(self, location: JobLocation, *, error: str | None = None, warning: str | None = None) -> None:
+        """Record how a location went. A failure counts as failure, or as a warning for a location that has
+        `on_error: warn`. The primary can't be allowed to fail."""
+        snapshot = self.snapshots.get(location.name)
+        sid = snapshot.snapshot_id if snapshot else None
+        if error is not None:
+            result: Result = "warning" if (location.on_error.value == "warn" and not location.primary) else "failure"
+            self.results[location.name] = LocationOutcome(location.name, result, False, error, sid)
+            log.log(
+                logging.WARNING if result == "warning" else logging.ERROR, "[%s] %s: %s", self.job, location.name, error
+            )
+        elif warning is not None:
+            self.results[location.name] = LocationOutcome(location.name, "warning", True, warning, sid)
+            log.warning("[%s] %s: %s", self.job, location.name, warning)
+        else:
+            self.results[location.name] = LocationOutcome(location.name, "success", True, None, sid)
+
+    def failed(self, name: str) -> bool:
+        return name in self.results and not self.results[name].saved
+
+    @property
+    def result(self) -> Result:
+        result: Result = "success"
+        for outcome in self.results.values():
+            result = worse(result, outcome.result)
+        return result
+
+    @property
+    def primary_ok(self) -> bool:
+        return not self.failed(self.plan.primary.name)
+
+    @property
+    def errors(self) -> list[str]:
+        errors: list[str] = []
+        for outcome in self.results.values():
+            if outcome.error:
+                errors.append(
+                    outcome.error if outcome.name == self.plan.primary.name else f"{outcome.name}: {outcome.error}"
+                )
+        return errors + self.hook_errors
 
 
 class JobRunner:
@@ -61,6 +175,7 @@ class JobRunner:
         *,
         in_container: ContainerExec,
         cancel: threading.Event,
+        locks: LocationLocks | None = None,
         repo_factory: RepoFactory | None = None,
         environ: Mapping[str, str] | None = None,
     ) -> None:
@@ -68,28 +183,36 @@ class JobRunner:
         self._state = state
         self._in_container = in_container
         self._cancel = cancel
+        self._locks = locks or LocationLocks()
         self._environ = dict(os.environ if environ is None else environ)
         self._repo_factory: RepoFactory = repo_factory or (lambda name, loc: Repository(name, loc, cancel))
 
-    def run(self, job: Job) -> RunOutcome:
+    def _repo(self, name: str) -> Repo:
+        return self._repo_factory(name, self._config.locations[name].location)
+
+    # Jobs
+
+    def run(self, job: Job, only: str | None = None) -> RunOutcome:
         started = datetime.now().astimezone()
         begin = time.monotonic()
-        outcome = self._run(job, started)
+        settings = job.settings
+        if settings is None or job.problems:
+            outcome = self._fail(job, started, f"the job has problems and doesn't run: {'; '.join(job.problems)}")
+        elif settings.is_dump:
+            outcome = self._fail(job, started, "database dumps can't be run yet")
+        elif settings.stop.value:
+            outcome = self._fail(job, started, "backup.stop can't be run yet")
+        else:
+            try:
+                plan = make_plan(settings.locations, only)
+            except ValueError as error:
+                return self._fail(job, started, str(error))
+            # Copies read the primary, so it is in use too
+            used = sorted({plan.primary.name, *(loc.name for loc in plan.locations)})
+            with self._locks.shared(used, self._cancel):
+                outcome = self._run(job, plan, started, partial=only is not None)
         self._record(job.name, outcome, time.monotonic() - begin)
         return outcome
-
-    def _record(self, name: str, outcome: RunOutcome, duration: float) -> None:
-        state = self._state.get(name)
-        state.last_started = outcome.started.isoformat()
-        state.last_finished = outcome.finished.isoformat()
-        state.last_result = outcome.result
-        state.last_error = outcome.error
-        state.last_snapshot = outcome.snapshot_id
-        state.last_duration = round(duration, 1)
-        state.last_added = outcome.data_added
-        if outcome.result != "failure":
-            state.last_success = outcome.finished.isoformat()
-        self._state.put(name, state)
 
     @staticmethod
     def _fail(job: Job, started: datetime, *errors: str) -> RunOutcome:
@@ -97,109 +220,152 @@ class JobRunner:
             log.error("[%s] %s", job.name, error)
         return RunOutcome(job.name, "failure", started, datetime.now().astimezone(), errors)
 
-    def _run(self, job: Job, started: datetime) -> RunOutcome:
+    def _record(self, name: str, outcome: RunOutcome, duration: float) -> None:
+        state = self._state.get(name)
+        if not outcome.partial:
+            state.last_started = outcome.started.isoformat()
+            state.last_finished = outcome.finished.isoformat()
+            state.last_result = outcome.result
+            state.last_error = outcome.error
+            state.last_snapshot = outcome.snapshot_id
+            state.last_duration = round(duration, 1)
+            state.last_added = outcome.data_added
+            if outcome.result != "failure":
+                state.last_success = outcome.finished.isoformat()
+        for location in outcome.locations:
+            part = state.locations.setdefault(location.name, PartState())
+            part.last_finished = outcome.finished.isoformat()
+            part.last_result = location.result
+            part.last_error = location.error
+            if location.saved:
+                part.last_success = outcome.finished.isoformat()
+        self._state.put(name, state)
+
+    def _run(self, job: Job, plan: RunPlan, started: datetime, *, partial: bool) -> RunOutcome:
         settings = job.settings
-        name = job.name
-        if settings is None or job.problems:
-            return self._fail(job, started, f"the job has problems and doesn't run: {'; '.join(job.problems)}")
-        if settings.is_dump:
-            return self._fail(job, started, "database dumps can't be run yet")
-        if settings.stop.value:
-            return self._fail(job, started, "backup.stop can't be run yet")
+        assert settings is not None
         assert job.mounts is not None
+        name = job.name
         try:
             hooks: dict[Phase, list[Hook]] = {
-                "pre": parse_hooks("pre", settings.pre.value) if settings.pre else [],
-                "post": parse_hooks("post", settings.post.value) if settings.post else [],
-                "final": parse_hooks("final", settings.final.value) if settings.final else [],
+                "pre": parse_hooks("pre", settings.pre.value) if settings.pre and plan.hooks else [],
+                "post": parse_hooks("post", settings.post.value) if settings.post and plan.hooks else [],
+                "final": parse_hooks("final", settings.final.value) if settings.final and plan.hooks else [],
             }
         except ConfigError as error:
             return self._fail(job, started, f"invalid hooks: {error}")
 
-        primary = settings.locations[0]
-        location = self._config.locations[primary.name].location
-        for other in settings.locations[1:]:
-            log.warning("[%s] not backing up to %s: copies to other locations aren't available yet", name, other.name)
+        progress = _Progress(name, plan)
 
-        def context(snapshot: str | None, errors: Sequence[str]) -> HookContext:
-            return HookContext(
+        def snapshot_id() -> str | None:
+            primary = progress.snapshots.get(plan.primary.name)
+            if primary and primary.snapshot_id:
+                return primary.snapshot_id
+            return next((s.snapshot_id for s in progress.snapshots.values() if s.snapshot_id), None)
+
+        def phase(which: Phase, result: Result | None) -> list[str]:
+            context = HookContext(
                 name,
                 job.target.name if job.target else None,
                 bool(job.target and job.target.running),
-                snapshot,
-                "; ".join(errors) or None,
+                snapshot_id(),
+                "; ".join(progress.errors) or None,
             )
-
-        def phase(which: Phase, result: Result | None, snapshot: str | None, errors: Sequence[str]) -> list[str]:
             return run_phase(
                 which,
                 hooks[which],
-                context(snapshot, errors),
+                context,
                 result,
                 in_container=self._in_container,
                 in_backup=_local,
                 base_env=self._environ,
             ).failures
 
-        log.info("[%s] starting, backing up to %s", name, primary.name)
-        errors: list[str] = []
-        result: Result = "success"
-        snapshot: BackupOutcome | None = None
+        targets = ", ".join(loc.name for loc in plan.locations)
+        log.info("[%s] starting, %s %s", name, "copying to" if not plan.direct else "backing up to", targets)
 
         # 1. pre
-        if self._cancel.is_set():
-            errors.append("interrupted before the start")
-        else:
-            failures = phase("pre", None, None, [])
-            if failures:
-                errors += failures
+        pre_failed = False
+        if plan.hooks:
+            if self._cancel.is_set():
+                progress.hook_errors.append("interrupted before the start")
+                pre_failed = True
+            elif failures := phase("pre", None):
+                progress.hook_errors += failures
+                pre_failed = True
 
-        # 3. snapshot
-        if errors:
-            result = "failure"
-        else:
-            try:
-                repo = self._repo_factory(primary.name, location)
-                repo.ensure()
-                paths = [source.local_path for source in job.mounts.sources]
-                excludes = translate_excludes(settings.exclude.value if settings.exclude else (), paths)
-                snapshot = repo.backup_paths(paths, excludes, [job_tag(name)])
-                if snapshot.warning:
-                    result = "warning"
-                    errors.append(f"the snapshot is incomplete: {snapshot.warning}")
-                    log.warning("[%s] %s", name, errors[-1])
-            except ResticError as error:
-                result = "failure"
-                errors.append("interrupted" if self._cancel.is_set() else str(error))
-                log.error("[%s] %s", name, errors[-1])
+        # 3. snapshots: the primary and the direct locations, inside the window of the hooks. They don't depend on each
+        # other, so one that fails doesn't stop the others.
+        if not pre_failed:
+            paths = [source.local_path for source in job.mounts.sources]
+            excludes = translate_excludes(settings.exclude.value if settings.exclude else (), paths)
+            for location in plan.direct:
+                if self._cancel.is_set():
+                    progress.done(location, error="interrupted")
+                    continue
+                try:
+                    repo = self._repo(location.name)
+                    repo.ensure()
+                    saved = repo.backup_paths(paths, excludes, [job_tag(name)])
+                except ResticError as error:
+                    progress.done(location, error="interrupted" if self._cancel.is_set() else str(error))
+                    continue
+                progress.snapshots[location.name] = saved
+                if saved.warning:
+                    progress.done(location, warning=f"the snapshot is incomplete: {saved.warning}")
+                else:
+                    progress.done(location)
+                    log.info("[%s] snapshot %s saved to %s", name, (saved.snapshot_id or "?")[:8], location.name)
 
-        snapshot_id = snapshot.snapshot_id if snapshot else None
-        if snapshot_id:
-            log.info("[%s] snapshot %s saved to %s", name, snapshot_id[:8], primary.name)
+        # The result the post hooks see: everything up to here
+        before_post: Result = "failure" if pre_failed else progress.result
 
-        # 5. post: always, it undoes what pre did. `when` sees the result of the steps before.
-        post_failures = phase("post", result, snapshot_id, errors)
-        if post_failures:
-            result = "failure"
-            errors += post_failures
+        # 5. post: always, it undoes what pre did
+        if plan.hooks and (post_failures := phase("post", before_post)):
+            progress.hook_errors += post_failures
 
-        # 7. forget
-        retention = primary.retention.value if primary.retention else None
-        if result != "failure" and retention is not None and not retention.is_empty:
-            try:
-                self._repo_factory(primary.name, location).forget(name, retention)
-                log.info("[%s] retention applied on %s: %s", name, primary.name, retention)
-            except ResticError as error:
-                result = "failure"
-                errors.append(str(error))
-                log.error("[%s] %s", name, errors[-1])
+        # 6. copies, after the window of the hooks. Without a snapshot of the primary there is nothing new to copy.
+        if plan.copies and not (plan.direct and not progress.primary_ok) and not pre_failed:
+            primary_repo = self._repo(plan.primary.name)
+            for location in plan.copies:
+                if self._cancel.is_set():
+                    progress.done(location, error="interrupted")
+                    continue
+                try:
+                    destination = self._repo(location.name)
+                    destination.ensure(copy_from=primary_repo)
+                    destination.copy_from(primary_repo, name)
+                except ResticError as error:
+                    progress.done(location, error="interrupted" if self._cancel.is_set() else str(error))
+                    continue
+                progress.done(location)
+                log.info("[%s] copied to %s", name, location.name)
+        elif plan.copies:
+            names = ", ".join(loc.name for loc in plan.copies)
+            log.warning("[%s] not copying to %s: nothing was saved to %s", name, names, plan.primary.name)
+
+        # 7. forget, with the retention of this job on each location that has its data
+        if not self._cancel.is_set():
+            for location in plan.locations:
+                outcome = progress.results.get(location.name)
+                retention = location.retention.value if location.retention else None
+                if outcome is None or not outcome.saved or retention is None or retention.is_empty:
+                    continue
+                try:
+                    self._repo(location.name).forget(name, retention)
+                    log.info("[%s] retention applied on %s: %s", name, location.name, retention)
+                except ResticError as error:
+                    progress.done(location, error=str(error))
+
+        result: Result = "failure" if (pre_failed or progress.hook_errors) else progress.result
 
         # 8. final: sees the result of the whole run. A failing final command can't fail a backup that exists.
-        final_failures = phase("final", result, snapshot_id, errors)
-        if final_failures:
-            errors += final_failures
-            if result == "success":
-                result = "warning"
+        if plan.hooks:
+            final_failures = phase("final", result)
+            if final_failures:
+                progress.hook_errors += final_failures
+                if result == "success":
+                    result = "warning"
 
         finished = datetime.now().astimezone()
         log.log(
@@ -209,6 +375,58 @@ class JobRunner:
             result,
             (finished - started).total_seconds(),
         )
+        first = next((s for s in progress.snapshots.values()), None)
         return RunOutcome(
-            name, result, started, finished, tuple(errors), snapshot_id, snapshot.data_added if snapshot else None
+            name,
+            result,
+            started,
+            finished,
+            tuple(progress.errors),
+            snapshot_id(),
+            first.data_added if first else None,
+            tuple(progress.results.values()),
+            partial,
         )
+
+    # Maintenance
+
+    def maintain(self, kind: Literal["prune", "check"], location: str) -> MaintenanceOutcome:
+        """Prune or check a location. Waits for the running jobs on it, and holds new ones back meanwhile."""
+        config = self._config.locations[location].location
+        with self._locks.exclusive(location, self._cancel) as held:
+            if not held:
+                return MaintenanceOutcome(kind, location, "failure", "interrupted before the start")
+            error: str | None = None
+            skipped = False
+            try:
+                repo = self._repo(location)
+                if not repo.exists():
+                    skipped = True
+                    log.info("Not running %s on %s: the repository doesn't exist yet", kind, location)
+                else:
+                    log.info("Running %s on %s", kind, location)
+                    if kind == "prune":
+                        repo.prune()
+                    else:
+                        repo.check(config.check_read_data_subset)
+            except ResticError as exc:
+                error = "interrupted" if self._cancel.is_set() else str(exc)
+        result: Result = "failure" if error else "success"
+        if error:
+            log.error("%s of %s failed: %s", kind, location, error)
+        elif not skipped:
+            log.info("%s of %s finished", kind, location)
+        if not skipped:
+            self._record_maintenance(kind, location, result, error)
+        return MaintenanceOutcome(kind, location, result, error)
+
+    def _record_maintenance(self, kind: str, location: str, result: Result, error: str | None) -> None:
+        parts = self._state.get_maintenance(location)
+        part = parts.setdefault(kind, PartState())
+        now = datetime.now().astimezone().isoformat()
+        part.last_finished = now
+        part.last_result = result
+        part.last_error = error
+        if result == "success":
+            part.last_success = now
+        self._state.put_maintenance(location, parts)
