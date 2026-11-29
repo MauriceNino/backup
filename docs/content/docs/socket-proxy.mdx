@@ -1,0 +1,69 @@
+---
+title: Docker socket proxy
+description: Give the backup container only the Docker API calls it needs
+---
+
+The backup container needs the Docker API to find containers and read their mounts. Mounting `/var/run/docker.sock`
+gives it, and anything that gets into it, control of the whole host. Put a socket proxy in between that only allows the
+calls the tool makes.
+
+The recommended proxy is [`wollomatic/socket-proxy`](https://github.com/wollomatic/socket-proxy): it allows requests by
+regular expression, and it runs as a non-root user. It needs the group of the socket (`group_add`, the number is
+`stat -c %g /var/run/docker.sock`) and the name of the client that may connect.
+
+```yaml
+services:
+  socket-proxy:
+    image: wollomatic/socket-proxy:1
+    group_add:
+      - '999' # stat -c %g /var/run/docker.sock
+    command:
+      - '-allowfrom=backup' # the service name of the backup container
+      - '-listenip=0.0.0.0'
+      - '-allowGET=/(v[0-9.]+/)?(version|containers/json|containers/[a-zA-Z0-9_.-]+/json|events)'
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - docker-socket
+
+  backup:
+    image: ghcr.io/mauricenino/backup:latest
+    environment:
+      DOCKER_HOST: tcp://socket-proxy:2375
+    networks:
+      - default
+      - docker-socket
+
+networks:
+  docker-socket:
+    internal: true # the proxy has no way out, and nothing else can reach it
+```
+
+## What is allowed
+
+| Request                             | Used for                                                                |
+| ----------------------------------- | ----------------------------------------------------------------------- |
+| `GET /version`                      | The Docker client detects the API version of the daemon.                |
+| `GET /containers/json`              | Finding the containers with a `backup.enable` label, with their mounts. |
+| `GET /containers/{id or name}/json` | Inspecting the backup container itself and the containers of `jobs:`.   |
+| `GET /events`                       | Noticing new and removed containers while running.                      |
+
+All of them are read-only. Nothing else is needed for what the tool does today, which was checked with the proxy's debug
+log: without any one of these entries (except `/events`, which is used by later versions) the commands fail with a `403`
+and the message points at the proxy's allowlist.
+
+<Callout type="warn">
+  The allowlist grows with the features that need more: running hooks and dumps in containers needs `POST` for exec, and
+  stopping containers needs `POST` for stop and start. Each feature's page lists the exact additional entries, and the
+  list here is updated with it.
+</Callout>
+
+## Why not tecnativa/docker-socket-proxy
+
+Its exec switch (`POST=1`) also allows creating containers, which is root on the host, so it isn't a real restriction
+for a tool that needs `exec`. `wollomatic/socket-proxy` allows each method and path by itself.
+
+## Mounting the socket directly
+
+It works, with `/var/run/docker.sock:/var/run/docker.sock:ro`, but `:ro` doesn't limit the API, only the file. Use it
+for a test, not for production.

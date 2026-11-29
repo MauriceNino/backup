@@ -1,0 +1,67 @@
+---
+title: Labels reference
+description: All labels a container can set, and how they merge with the defaults
+---
+
+Labels describe the backup of one container. Every label has the prefix `backup.`. The
+[YAML file](configuration#jobs-for-containers-without-labels) accepts the same keys without the prefix, so labels and
+YAML are two spellings of the same settings.
+
+A label that isn't in this table is an error, so a typo (`backup.schedul`) doesn't silently turn into a missing backup.
+The job is shown with the problem by `backup jobs`.
+
+<Callout type="warn">
+  The labels for hooks, dumps, stopping, pings and `backup.exclude` are already read and validated, but they only take
+  effect in the versions that add running backups. The table says which label belongs to which part of the tool.
+</Callout>
+
+| Label                         | Meaning                                                                                                     |
+| ----------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `backup.enable`               | `true` to opt in. Required. `false` is the same as no label.                                                |
+| `backup.name`                 | Job name. Default `<compose project>-<service>`, or the container name.                                     |
+| `backup.schedule`             | Cron expression, `@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly` or `@every 6h`.                      |
+| `backup.schedule.<location>`  | Schedule for one location, which is then served separately from the job's schedule.                         |
+| `backup.locations`            | Comma-separated location names, a subset of the defined ones. The first is the primary.                     |
+| `backup.retention`            | `daily=3,weekly=2,monthly=2`. Keys: `last`, `hourly`, `daily`, `weekly`, `monthly`, `yearly`, `within=30d`. |
+| `backup.retention.<location>` | Retention for one location.                                                                                 |
+| `backup.mode.<location>`      | `copy` or `direct` for this job, overrides the location's mode.                                             |
+| `backup.on-error.<location>`  | `fail` or `warn` for this job, overrides the location's setting.                                            |
+| `backup.paths`                | Comma-separated container paths to back up. Default: all mounts of the container.                           |
+| `backup.exclude`              | Comma-separated restic exclude patterns, relative to the backed-up paths.                                   |
+| `backup.stop`                 | `true`: stop the container during the backup.                                                               |
+| `backup.stop.with`            | Other services of the same Compose project to stop along with it.                                           |
+| `backup.dump`                 | Dump preset: `mariadb`, `mysql`, `postgres` or `sqlite:<absolute path>`. Replaces the file backup.          |
+| `backup.dump.command`         | Custom dump command run in the container. Replaces the file backup.                                         |
+| `backup.dump.restore`         | Custom restore command that reads the dump from stdin.                                                      |
+| `backup.pre`                  | Commands run before the backup, one per line.                                                               |
+| `backup.post`                 | Commands run right after the snapshot is taken.                                                             |
+| `backup.final`                | Commands run at the very end, after all locations.                                                          |
+| `backup.ping`                 | healthchecks.io-style base URL.                                                                             |
+
+Lists (`backup.locations`, `backup.paths`, `backup.exclude`, `backup.stop.with`) are separated by commas or new lines.
+The names of locations are lowercase letters, digits, `_` and `-`. `_` and `-` are the same in key names, so
+`backup.on_error.s3` also works.
+
+A job can also be invalid in ways that are only visible together: `backup.dump` and `backup.dump.command` exclude each
+other, a dump replaces the file backup (so `backup.paths` and `backup.exclude` can't be set), `backup.stop.with` needs
+`backup.stop`, and the per-location keys can only name locations of the job.
+
+## How settings merge
+
+Every key is merged on its own, so a container that only sets `backup.schedule` keeps the default locations and
+retention. From lowest to highest priority:
+
+1. The built-in default.
+2. `defaults:` in the YAML file, then `BACKUP_*` environment variables of the backup container.
+3. The labels of the container (or its entry under `jobs:`).
+4. The [location's own settings](configuration#locations) (`retention`, `schedule`, `mode`, `on_error`), for that
+   location.
+5. The per-location labels of the container (`backup.retention.s3`), for that location.
+
+So a location's own retention is stronger than `defaults:` and than the container's plain `backup.retention`, and only
+`backup.retention.<location>` overrides it. A location with its own schedule is served on it even for jobs that back up
+more often, and `backup.schedule.<location>` changes that for one job.
+
+A hook phase (`pre`, `post`, `final`) replaces the default for that phase as a whole, lines are not merged.
+
+`backup config` shows the effective value of every key and where it came from.

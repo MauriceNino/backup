@@ -1,0 +1,117 @@
+---
+title: Getting started
+description: Back up a web app and its database with one backup container
+---
+
+This sets up the backup container next to a web app and a database, with one local location.
+
+## 1. Add the backup container
+
+```yaml title="docker-compose.yml"
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_PASSWORD: change-me
+    volumes:
+      - db:/var/lib/postgresql/data
+    labels:
+      backup.enable: 'true'
+      backup.dump: postgres
+      backup.schedule: '@hourly'
+
+  app:
+    image: my-web-app:latest
+    volumes:
+      - uploads:/var/www/uploads
+    labels:
+      backup.enable: 'true'
+
+  backup:
+    image: ghcr.io/mauricenino/backup:latest
+    environment:
+      DOCKER_HOST: tcp://socket-proxy:2375
+    volumes:
+      - ./backup.yml:/config/backup.yml:ro
+      # The data of the containers to back up, read-only
+      - uploads:/sources/uploads:ro
+      # Where the backups go
+      - ./backups:/repos/local
+    secrets:
+      - restic-password
+    networks:
+      - default
+      - docker-socket
+
+  # Gives the backup container only the Docker API calls it needs, see "Docker socket proxy"
+  socket-proxy:
+    image: wollomatic/socket-proxy:1
+    # The group of the Docker socket: stat -c %g /var/run/docker.sock
+    group_add:
+      - '999'
+    command:
+      - '-allowfrom=backup'
+      - '-listenip=0.0.0.0'
+      - '-allowGET=/(v[0-9.]+/)?(version|containers/json|containers/[a-zA-Z0-9_.-]+/json|events)'
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - docker-socket
+
+secrets:
+  restic-password:
+    file: ./restic-password.txt
+
+volumes:
+  db:
+  uploads:
+
+networks:
+  docker-socket:
+    internal: true
+```
+
+<Callout type="warn">
+  The password of the restic repository encrypts all backups. Without it they can't be restored, so keep a copy outside
+  of this host. See [Docker socket proxy](socket-proxy) for what the proxy allows and why it is recommended over
+  mounting the Docker socket.
+</Callout>
+
+## 2. Describe where backups go
+
+```yaml title="backup.yml"
+defaults:
+  schedule: '0 4 * * *'
+  retention:
+    daily: 3
+    weekly: 2
+    monthly: 2
+
+locations:
+  local:
+    repository: /repos/local
+    password_file: /run/secrets/restic-password
+```
+
+With a single location, containers use it without naming it. [Locations](configuration#locations) lists the settings of
+a location, and [Configuration](configuration) explains how defaults, locations and labels merge.
+
+## 3. Check it
+
+```bash
+docker compose up -d
+docker compose exec backup backup jobs
+```
+
+```text
+JOB       CONTAINER   WHAT      SCHEDULE   NEXT RUN          LOCATIONS
+shop-app  shop-app-1  files     0 4 * * *  2026-12-01 04:00  local
+shop-db   shop-db-1   postgres  @hourly    2026-11-30 13:00  local
+```
+
+`backup jobs` lists what was found and checks every job. A volume that the backup container doesn't mount is reported
+with the exact line to add to its `volumes:`, and a typo in a label is an error instead of being ignored.
+`backup config` shows every effective setting and where it came from. See the [CLI reference](cli).
+
+Every container that you want to back up needs its data mounted into the backup container, see
+[Reading the data](concepts#reading-the-data).

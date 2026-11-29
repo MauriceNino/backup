@@ -1,0 +1,132 @@
+---
+title: YAML and environment reference
+description: The configuration file and environment variables of the backup container
+---
+
+The backup container is configured with a YAML file (`/config/backup.yml`, or the path in `BACKUP_CONFIG`) and
+environment variables. Both can be used together, and an environment variable wins over the same setting in the file.
+
+An invalid configuration is reported with every problem at once, with the file, key or variable it is in.
+
+```yaml title="backup.yml"
+defaults:
+  schedule: '0 4 * * *'
+  locations: [local, s3]
+  retention:
+    daily: 3
+    weekly: 2
+    monthly: 2
+
+locations:
+  local:
+    repository: /repos/local
+    password_file: /run/secrets/restic-password
+  s3:
+    repository: s3:https://s3.eu-central-1.amazonaws.com/my-bucket/backups
+    password_file: /run/secrets/restic-password
+    env:
+      AWS_ACCESS_KEY_ID: AKIA...
+      AWS_SECRET_ACCESS_KEY: ...
+    mode: copy
+    on_error: fail
+    schedule: '0 3 * * *'
+    retention:
+      daily: 7
+      weekly: 4
+      monthly: 12
+    prune_schedule: '0 5 * * 0'
+
+notifications:
+  urls: ['discord://token@channel']
+  on: [failure]
+
+jobs:
+  legacy-app:
+    container: legacy-app-1
+    paths: [/var/lib/app]
+```
+
+<Callout>
+  Booleans are `true` and `false` only. Unlike plain YAML 1.1, `on`, `off`, `yes` and `no` are plain text, so keys like
+  `on:` under `notifications` work.
+</Callout>
+
+## Defaults
+
+`defaults:` sets the keys that containers inherit: `schedule`, `locations`, `retention`, `exclude`, `stop`, `stop.with`,
+`pre`, `post`, `final` and `ping`. Keys that only make sense on a job (`name`, `paths`, `dump`, ...) and the
+per-location keys (`retention.s3`) can't be defaults. Set a location's own values on the location instead.
+
+The same keys are environment variables with the prefix `BACKUP_`: `BACKUP_SCHEDULE`, `BACKUP_LOCATIONS`,
+`BACKUP_RETENTION=daily=3,weekly=2`, `BACKUP_STOP_WITH`, `BACKUP_PRE` and so on.
+
+If a container doesn't set `locations` and `defaults` doesn't either, the only defined location is used. With several
+locations, the order and the primary have to be spelled out. A job also needs a schedule from one of the two.
+
+## Locations
+
+A location is a restic repository. The names are lowercase letters, digits, `_` and `-`. The repositories are created on
+first use.
+
+| Key                      | Meaning                                                                                        |
+| ------------------------ | ---------------------------------------------------------------------------------------------- |
+| `repository`             | The restic repository: a path, `s3:...`, `b2:...`, `sftp:...`, `rest:...`, `rclone:...`.       |
+| `password_file`          | File with the repository password (a Docker secret). Or `password` for the password itself.    |
+| `env`                    | Variables that are only passed to restic and rclone for this location, like cloud credentials. |
+| `mode`                   | `copy` (default) or `direct`: how jobs reach this location, if it isn't the primary.           |
+| `on_error`               | `fail` (default) or `warn`: whether a failed backup to this location fails the whole run.      |
+| `schedule`               | The schedule on which this location is served, instead of the job's.                           |
+| `retention`              | Retention for this location, stronger than the defaults.                                       |
+| `prune_schedule`         | When to prune. Default `@weekly`.                                                              |
+| `check_schedule`         | When to check the repository. Off by default.                                                  |
+| `check_read_data_subset` | The `--read-data-subset` of the check, like `10%`.                                             |
+
+One of `password`, `password_file` or a `RESTIC_PASSWORD*` variable in `env` is required, and `password` and
+`password_file` can't be combined.
+
+Locations can be defined entirely with environment variables, `BACKUP_LOCATION_<NAME>_<KEY>`. The name is lowercased,
+the key is any key of the table, and `ENV_` sets a variable of `env`:
+
+```bash
+BACKUP_LOCATION_S3_REPOSITORY=s3:https://s3.eu-central-1.amazonaws.com/my-bucket/backups
+BACKUP_LOCATION_S3_PASSWORD_FILE=/run/secrets/restic-password
+BACKUP_LOCATION_S3_RETENTION=daily=7,weekly=4
+BACKUP_LOCATION_S3_ENV_AWS_ACCESS_KEY_ID=AKIA...
+```
+
+## Secrets
+
+Any `BACKUP_*` variable accepts a `_FILE` variant that reads the value from a file, for example `BACKUP_PING_FILE` or
+`BACKUP_LOCATION_S3_REPOSITORY_FILE`. Use it for values that contain tokens or passwords, together with Docker secrets.
+`BACKUP_LOCATION_<NAME>_PASSWORD_FILE` is the exception: it is the `password_file` setting itself.
+
+`backup config` never prints secrets: passwords, `env` values, notification and ping URLs are masked, and so is the
+password in a repository URL like `rest:https://user:secret@host/`.
+
+## Other settings
+
+| YAML key          | Environment variable                  | Meaning                                                                       |
+| ----------------- | ------------------------------------- | ----------------------------------------------------------------------------- |
+| `concurrency`     | `BACKUP_CONCURRENCY`                  | Jobs that run in parallel. Default `1`.                                       |
+| `include_stopped` | `BACKUP_INCLUDE_STOPPED`              | Also back up containers that aren't running. Default `false`.                 |
+| `notifications`   | `BACKUP_NOTIFICATIONS_URLS`, `..._ON` | Where to notify (`urls`) and on what (`on`: `failure`, `warning`, `success`). |
+| -                 | `BACKUP_CONFIG`                       | Path of the YAML file. Default `/config/backup.yml`.                          |
+
+An unknown `BACKUP_*` variable is reported as a warning by `backup config`.
+
+## Jobs for containers without labels
+
+For containers that can't carry labels, add a job to the YAML file. It takes the same keys as the labels, without the
+`backup.` prefix, and the per-location keys keep their dot (`retention.s3`):
+
+```yaml
+jobs:
+  legacy-app:
+    container: legacy-app-1 # the name of the container, required
+    paths: [/var/lib/app]
+    schedule: '@daily'
+    retention.local: daily=14
+    enable: false # switch it off without removing it
+```
+
+The key is the name of the job. A container can be configured by its labels or by an entry here, not both.

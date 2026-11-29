@@ -52,7 +52,7 @@ default.
   ```
 - **Run specific tests**:
   ```bash
-  uv run pytest tests/test_config
+  uv run pytest tests/test_resolve.py
   ```
 - **Run the integration tests**:
   ```bash
@@ -141,6 +141,11 @@ update one, change the version and both checksums (from `SHA256SUMS` on the rele
 ## Project Structure
 
 - `src/backup/`: Core Python source code.
+  - `config/`: Reading and merging the configuration: value types, keys, labels, YAML and environment, resolving a job.
+  - `docker/`: Everything that talks to Docker. The rest of the code only sees the plain `Target` and `Mount` types of
+    `targets.py`, so it doesn't depend on Docker.
+  - `mounts.py`: Matching the mounts of a container to the ones of the backup container.
+  - `jobs.py`, `render.py`, `cli.py`: Building the jobs, printing them, and the `backup` command.
 - `tests/`: Test suite using `pytest`.
 - `examples/`: Docker Compose examples, one per feature or stack.
 - `docs/`: Documentation site (built with Next.js/Fumadocs).

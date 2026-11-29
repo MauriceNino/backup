@@ -1,0 +1,71 @@
+---
+title: Concepts
+description: Jobs, locations and how the backup container reads the data of other containers
+---
+
+## Jobs
+
+A **job** is what gets backed up together: the files of one container, or a database dump of one container.
+
+A container with `backup.enable: 'true'` is one job. It is named after its Compose project and service
+(`shop-postgres`), or after the container when it isn't part of a Compose project. Set `backup.name` to choose another
+name. Job names are used in the CLI, in snapshot tags and in notifications, and have to be unique: letters, digits, `.`,
+`_` and `-`.
+
+Containers opt in. There is no "back up everything" mode, and containers without `backup.enable` are never touched.
+Containers that can't carry labels get an entry under [`jobs:`](configuration#jobs-for-containers-without-labels) in the
+YAML file instead.
+
+<Callout>
+  A container that isn't running is skipped by default, because stopped containers are usually stopped on purpose. Set
+  `BACKUP_INCLUDE_STOPPED=true` (or `include_stopped: true` in the YAML file) to include them. Their files can be backed
+  up, but there is nothing to run dumps or hooks in. Jobs from the YAML file are always included.
+</Callout>
+
+## Locations
+
+A **location** is a restic repository with its credentials and the defaults for everything that is backed up to it:
+retention, schedule and mode. Locations are defined only on the backup container, never on the containers that are
+backed up. A container can only choose among them by name, so it can't redirect backups or read credentials.
+
+A job backs up to one or more locations. The first one is the **primary**, the others receive copies.
+
+## Reading the data
+
+The backup container reads the files of other containers through its own mounts. Mount the data of every container that
+you back up, read-only, anywhere in the backup container:
+
+```yaml
+backup:
+  volumes:
+    - ./data/uploads:/sources/uploads:ro
+    - nextcloud-data:/sources/nextcloud:ro
+```
+
+`/sources/<anything>` is only a convention. At run time, the backup container inspects the target and itself, and
+matches each mount of the target to one of its own mounts:
+
+| The target mounts                 | The backup container mounts                                           |
+| --------------------------------- | --------------------------------------------------------------------- |
+| a volume                          | the same volume                                                       |
+| a host directory                  | the same directory                                                    |
+| a host directory (`./data/lobby`) | a parent directory (`./data`): the data is found below it, at `lobby` |
+
+A mount without a match is an error that prints the exact line to add to the Compose file:
+
+```text
+/var/lib/db is volume shop_db, which the backup container doesn't mount. Add this to its volumes (or limit what is
+backed up with backup.paths): - shop_db:/sources/shop_db:ro
+```
+
+By default every volume and bind mount of the container is backed up (`backup.paths` limits it to some of them or to
+folders inside them). Data inside the container's own file system can't be backed up, and neither can tmpfs mounts.
+
+<Callout>
+  Volume names are the names Docker knows, which in a Compose project start with the project name (`shop_db` for the
+  volume `db` of the project `shop`). In the same Compose file, mount it as `db`. In another one, declare it as
+  `external` with the full name.
+</Callout>
+
+There are no helper containers and no `--volumes-from`. Creating containers needs rights that amount to root on the
+host, which the [socket proxy](socket-proxy) deliberately doesn't give to the backup container.

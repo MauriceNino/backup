@@ -12,13 +12,20 @@ requires-python = ">=3.12"
 authors = [{ name = "MauriceNino" }]
 
 # Kept small on purpose, each one is added together with the feature that needs it
-dependencies = []
+dependencies = [
+    "croniter>=7.0.0",
+    "docker>=7.2.0",
+    "pydantic>=2.14.4",
+    "pyyaml>=6.0.4",
+]
 
 [dependency-groups]
 dev = [
     "pytest>=8.0",
     "ruff>=0.8",
     "pyright>=1.1",
+    "types-pyyaml>=6.0.12.20261122",
+    "types-croniter>=6.2.4.20261122",
 ]
 
 [project.scripts]
@@ -64,8 +71,14 @@ ignore = [
     "S311",   # pseudo-random generators (not crypto)
 ]
 
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = [
+    "S105", # test passwords
+    "S106",
+]
+
 [tool.ruff.lint.isort]
-known-first-party = ["backup"]
+known-first-party = ["backup", "tests"]
 
 [tool.pyright]
 include = ["src"]

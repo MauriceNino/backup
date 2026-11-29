@@ -26,6 +26,8 @@ A web app with a database, backed up to a local directory every night:
 services:
   db:
     image: postgres:17
+    environment:
+      POSTGRES_PASSWORD: change-me
     labels:
       backup.enable: "true"
       backup.dump: postgres
@@ -41,10 +43,18 @@ services:
     image: ghcr.io/mauricenino/backup:latest
     environment:
       BACKUP_SCHEDULE: "0 4 * * *"
+      BACKUP_LOCATION_LOCAL_REPOSITORY: /repos/local
+      BACKUP_LOCATION_LOCAL_PASSWORD_FILE: /run/secrets/restic-password
+    secrets:
+      - restic-password
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - uploads:/sources/uploads:ro
       - ./backups:/repos/local
+
+secrets:
+  restic-password:
+    file: ./restic-password.txt
 
 volumes:
   uploads:

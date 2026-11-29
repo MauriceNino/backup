@@ -1,0 +1,183 @@
+"""Merge the settings of a job with the defaults and its locations.
+
+From lowest to highest priority, per key:
+
+1. The built-in default.
+2. `defaults:` in the YAML file, then `BACKUP_*` environment variables.
+3. The job: labels, or its entry in the YAML file.
+4. The location's own settings (`retention`, `schedule`, `mode`, `on_error`), for that location.
+5. The per-location keys of the job (`backup.retention.s3`), for that location.
+
+The schedule of a job is its own key. A location with its own schedule (4 or 5) is served on that schedule on top of it.
+"""
+
+from dataclasses import dataclass
+from typing import Any
+
+from backup.config.keys import Layer, Value
+from backup.config.model import GlobalConfig, LocationConfig
+from backup.config.types import NAME_PATTERN, Mode, OnError, Retention, Schedule
+
+BUILT_IN = "built-in default"
+
+
+def pick[T](*candidates: Value[T] | None) -> Value[T] | None:
+    """The first one that is set, candidates go from highest to lowest priority."""
+    return next((c for c in candidates if c is not None), None)
+
+
+@dataclass(frozen=True)
+class JobLocation:
+    """The effective settings of a job for one of its locations."""
+
+    name: str
+    primary: bool
+    # Set when the location is served on its own schedule instead of the job's
+    own_schedule: Value[Schedule] | None
+    retention: Value[Retention] | None
+    mode: Value[Mode]
+    on_error: Value[OnError]
+
+
+@dataclass(frozen=True)
+class JobSettings:
+    name: Value[str]
+    schedule: Value[Schedule]
+    locations: tuple[JobLocation, ...]
+    locations_source: str
+    paths: Value[tuple[str, ...]] | None
+    exclude: Value[tuple[str, ...]] | None
+    stop: Value[bool]
+    stop_with: Value[tuple[str, ...]] | None
+    dump: Value[str] | None
+    dump_command: Value[str] | None
+    dump_restore: Value[str] | None
+    pre: Value[str] | None
+    post: Value[str] | None
+    final: Value[str] | None
+    ping: Value[str] | None
+
+    @property
+    def is_dump(self) -> bool:
+        return self.dump is not None or self.dump_command is not None
+
+    @property
+    def mount_paths(self) -> tuple[str, ...] | None:
+        """The container paths that need a matching mount. None means every mount of the container."""
+        if self.dump_command is not None:
+            return ()
+        if self.dump is not None:
+            return (self.dump.value.removeprefix("sqlite:"),) if self.dump.value.startswith("sqlite:") else ()
+        return self.paths.value if self.paths else None
+
+
+def _location_value[T](config: LocationConfig, field: str, value: T | None) -> Value[T] | None:
+    if value is None:
+        return None
+    return Value(value, config.sources.get(field, BUILT_IN))
+
+
+def resolve_job(config: GlobalConfig, job: Layer, default_name: Value[str], problems: list[str]) -> JobSettings | None:
+    """Returns None when the job can't be resolved. `problems` may already hold the problems of reading the job."""
+    defaults = config.defaults
+
+    def inherited(base: str) -> Value[Any] | None:
+        return pick(job.get(base), defaults.get(base))
+
+    name = pick(job.get("name")) or default_name
+    if not NAME_PATTERN.fullmatch(name.value):
+        problems.append(f"{name.source}: invalid job name {name.value!r}, set backup.name")
+
+    schedule = inherited("schedule")
+    if schedule is None:
+        problems.append("no schedule: set backup.schedule on the container or schedule in defaults")
+
+    configured = inherited("locations")
+    if configured is None:
+        if len(config.locations) == 1:
+            configured = Value(tuple(config.locations), "the only location")
+        else:
+            problems.append("no locations: set backup.locations on the container or locations in defaults")
+    location_names: tuple[str, ...] = configured.value if configured else ()
+    if configured and not location_names:
+        problems.append(f"{configured.source}: no locations")
+    if len(set(location_names)) != len(location_names):
+        problems.append(f"{configured.source if configured else 'locations'}: a location is listed twice")
+    unknown = [n for n in location_names if n not in config.locations]
+    if unknown:
+        known = ", ".join(config.locations) or "none defined"
+        problems.append(
+            f"{configured.source if configured else 'locations'}: unknown location {unknown[0]!r} ({known})"
+        )
+
+    for ref, value in job.values.items():
+        if ref.location is not None and ref.location not in location_names:
+            problems.append(f"{value.source}: {ref.location!r} is not one of the locations of this job")
+
+    job_locations: list[JobLocation] = []
+    for index, location_name in enumerate(location_names):
+        if location_name not in config.locations:
+            continue
+        lc = config.locations[location_name]
+        loc = lc.location
+        primary = index == 0
+        job_locations.append(
+            JobLocation(
+                name=location_name,
+                primary=primary,
+                own_schedule=pick(job.get("schedule", location_name), _location_value(lc, "schedule", loc.schedule)),
+                retention=pick(
+                    job.get("retention", location_name),
+                    _location_value(lc, "retention", loc.retention),
+                    job.get("retention"),
+                    defaults.get("retention"),
+                ),
+                mode=Value("direct", "primary location")
+                if primary
+                else pick(
+                    job.get("mode", location_name),
+                    Value(loc.mode, lc.sources.get("mode", BUILT_IN)),
+                )
+                or Value(loc.mode, BUILT_IN),
+                on_error=pick(
+                    job.get("on-error", location_name), Value(loc.on_error, lc.sources.get("on_error", BUILT_IN))
+                )
+                or Value(loc.on_error, BUILT_IN),
+            )
+        )
+
+    stop = inherited("stop") or Value(False, BUILT_IN)
+    stop_with = inherited("stop.with")
+    dump, dump_command, dump_restore = job.get("dump"), job.get("dump.command"), job.get("dump.restore")
+    paths, exclude = job.get("paths"), inherited("exclude")
+
+    if dump and dump_command:
+        problems.append(f"{dump.source} and {dump_command.source} can't be combined, use one of them")
+    if (dump or dump_command) and (paths or job.get("exclude")):
+        other = paths or job.get("exclude")
+        assert other is not None
+        problems.append(f"{other.source}: a dump replaces the file backup, remove it or the dump")
+    if dump_restore and not (dump or dump_command):
+        problems.append(f"{dump_restore.source}: only makes sense together with backup.dump or backup.dump.command")
+    if stop_with and job.get("stop.with") and not stop.value:
+        problems.append(f"{stop_with.source}: only used together with backup.stop=true")
+
+    if problems or schedule is None or configured is None:
+        return None
+    return JobSettings(
+        name=name,
+        schedule=schedule,
+        locations=tuple(job_locations),
+        locations_source=configured.source,
+        paths=paths,
+        exclude=exclude,
+        stop=stop,
+        stop_with=stop_with,
+        dump=dump,
+        dump_command=dump_command,
+        dump_restore=dump_restore,
+        pre=inherited("pre"),
+        post=inherited("post"),
+        final=inherited("final"),
+        ping=inherited("ping"),
+    )

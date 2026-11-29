@@ -1,0 +1,227 @@
+from collections.abc import Mapping
+
+from backup.config.keys import Value
+from backup.config.labels import layer_from_labels
+from backup.config.model import GlobalConfig
+from backup.config.resolve import JobLocation, JobSettings, resolve_job
+from backup.config.types import Retention, Schedule
+from tests.conftest import ConfigFactory
+
+
+def resolve(config: GlobalConfig, labels: Mapping[str, str], name: str = "shop-db") -> tuple[JobSettings | None, str]:
+    problems: list[str] = []
+    layer = layer_from_labels({"backup.enable": "true", **labels}, problems)
+    settings = resolve_job(config, layer, Value(name, "container name"), problems)
+    return settings, "\n".join(problems)
+
+
+def ok(config: GlobalConfig, labels: Mapping[str, str]) -> JobSettings:
+    settings, problems = resolve(config, labels)
+    assert settings is not None, problems
+    return settings
+
+
+def loc(settings: JobSettings, name: str) -> JobLocation:
+    return next(item for item in settings.locations if item.name == name)
+
+
+class TestPrecedence:
+    """built-in < defaults < job < location block < job per-location keys"""
+
+    def test_defaults_and_location_block(self, make_config: ConfigFactory) -> None:
+        settings = ok(make_config(), {})
+
+        assert settings.schedule.value == Schedule.parse("0 4 * * *")
+        assert settings.schedule.source == "yaml defaults.schedule"
+        assert [item.name for item in settings.locations] == ["local", "s3"]
+        # `local` has no retention of its own, so the default applies
+        assert loc(settings, "local").retention is not None
+        assert loc(settings, "local").retention.value == Retention(daily=3, weekly=2)  # pyright: ignore[reportOptionalMemberAccess]
+        assert loc(settings, "local").retention.source == "yaml defaults.retention"  # pyright: ignore[reportOptionalMemberAccess]
+        # the location's own retention beats the default
+        s3 = loc(settings, "s3")
+        assert s3.retention is not None
+        assert s3.retention.value == Retention(daily=7, monthly=12)
+        assert s3.retention.source == "yaml locations.s3.retention"
+
+    def test_job_wide_retention_does_not_override_a_location_block(self, make_config: ConfigFactory) -> None:
+        settings = ok(make_config(), {"backup.retention": "daily=1"})
+
+        local, s3 = loc(settings, "local"), loc(settings, "s3")
+        assert local.retention is not None
+        assert (local.retention.value, local.retention.source) == (Retention(daily=1), "label backup.retention")
+        assert s3.retention is not None
+        assert s3.retention.value == Retention(daily=7, monthly=12)
+
+    def test_per_location_job_key_beats_everything(self, make_config: ConfigFactory) -> None:
+        settings = ok(
+            make_config(),
+            {"backup.retention": "daily=1", "backup.retention.s3": "daily=14", "backup.retention.local": "last=2"},
+        )
+
+        s3, local = loc(settings, "s3"), loc(settings, "local")
+        assert s3.retention is not None
+        assert (s3.retention.value, s3.retention.source) == (Retention(daily=14), "label backup.retention.s3")
+        assert local.retention is not None
+        assert local.retention.value == Retention(last=2)
+
+    def test_env_beats_yaml_defaults_and_job_beats_env(self, make_config: ConfigFactory) -> None:
+        config = make_config(env={"BACKUP_RETENTION": "daily=9", "BACKUP_SCHEDULE": "@hourly"})
+
+        settings = ok(config, {})
+        local = loc(settings, "local")
+        assert local.retention is not None
+        assert (local.retention.value, local.retention.source) == (Retention(daily=9), "env BACKUP_RETENTION")
+        assert settings.schedule.source == "env BACKUP_SCHEDULE"
+
+        settings = ok(config, {"backup.schedule": "@daily"})
+        assert settings.schedule.source == "label backup.schedule"
+
+    def test_job_schedule_is_separate_from_location_schedules(self, make_config: ConfigFactory) -> None:
+        settings = ok(make_config(), {"backup.schedule": "@hourly"})
+
+        assert settings.schedule.value == Schedule.parse("@hourly")
+        assert loc(settings, "local").own_schedule is None
+        s3 = loc(settings, "s3")
+        assert s3.own_schedule is not None
+        assert (s3.own_schedule.value, s3.own_schedule.source) == (
+            Schedule.parse("0 3 * * *"),
+            "yaml locations.s3.schedule",
+        )
+
+    def test_per_location_schedule_label(self, make_config: ConfigFactory) -> None:
+        settings = ok(make_config(), {"backup.schedule.s3": "@weekly", "backup.schedule.local": "@every 30m"})
+
+        assert str(loc(settings, "s3").own_schedule.value) == "@weekly"  # pyright: ignore[reportOptionalMemberAccess]
+        assert str(loc(settings, "local").own_schedule.value) == "@every 30m"  # pyright: ignore[reportOptionalMemberAccess]
+
+    def test_mode_and_on_error(self, make_config: ConfigFactory) -> None:
+        settings = ok(make_config(), {})
+        assert (loc(settings, "local").mode.value, loc(settings, "local").mode.source) == ("direct", "primary location")
+        assert (loc(settings, "s3").mode.value, loc(settings, "s3").mode.source) == ("copy", "yaml locations.s3.mode")
+        assert loc(settings, "s3").on_error.value == "warn"
+        assert loc(settings, "local").on_error.value == "fail"
+
+        settings = ok(make_config(), {"backup.mode.s3": "direct", "backup.on-error.s3": "fail"})
+        assert loc(settings, "s3").mode.value == "direct"
+        assert loc(settings, "s3").on_error.source == "label backup.on-error.s3"
+
+    def test_the_primary_is_always_direct(self, make_config: ConfigFactory) -> None:
+        settings = ok(make_config(), {"backup.locations": "s3,local", "backup.mode.s3": "copy"})
+
+        assert [item.name for item in settings.locations] == ["s3", "local"]
+        assert settings.locations[0].primary
+        assert settings.locations[0].mode.value == "direct"
+        assert settings.locations[1].mode.value == "copy"
+
+
+class TestSettings:
+    def test_default_name_and_override(self, make_config: ConfigFactory) -> None:
+        assert ok(make_config(), {}).name.value == "shop-db"
+        assert ok(make_config(), {"backup.name": "database"}).name.value == "database"
+
+    def test_hooks_replace_the_default_as_a_whole(self, make_config: ConfigFactory) -> None:
+        config = make_config(env={"BACKUP_PRE": "a\nb", "BACKUP_FINAL": "notify"})
+
+        settings = ok(config, {"backup.pre": "c"})
+
+        assert settings.pre is not None
+        assert settings.pre.value == "c"
+        assert settings.final is not None
+        assert settings.final.value == "notify"
+        assert settings.post is None
+
+    def test_exclude_inherits_and_overrides(self, make_config: ConfigFactory) -> None:
+        config = make_config(env={"BACKUP_EXCLUDE": "*.tmp"})
+
+        assert ok(config, {}).exclude.value == ("*.tmp",)  # pyright: ignore[reportOptionalMemberAccess]
+        assert ok(config, {"backup.exclude": "*.jar,!plugins/*.jar"}).exclude.value == (  # pyright: ignore[reportOptionalMemberAccess]
+            "*.jar",
+            "!plugins/*.jar",
+        )
+
+    def test_mount_paths(self, make_config: ConfigFactory) -> None:
+        config = make_config()
+
+        assert ok(config, {}).mount_paths is None
+        assert ok(config, {"backup.paths": "/data,/var/www"}).mount_paths == ("/data", "/var/www")
+        assert ok(config, {"backup.dump": "postgres"}).mount_paths == ()
+        assert ok(config, {"backup.dump": "sqlite:/data/db.sqlite"}).mount_paths == ("/data/db.sqlite",)
+        assert ok(config, {"backup.dump.command": "pg_dump x"}).mount_paths == ()
+
+    def test_single_location_is_implied(self, make_config: ConfigFactory) -> None:
+        config = make_config(
+            "defaults:\n  schedule: '@daily'\nlocations:\n  only:\n    repository: /r\n    password: x\n"
+        )
+
+        settings = ok(config, {})
+
+        assert [item.name for item in settings.locations] == ["only"]
+        assert settings.locations_source == "the only location"
+
+
+class TestProblems:
+    def test_no_schedule(self, make_config: ConfigFactory) -> None:
+        config = make_config("locations:\n  a:\n    repository: /r\n    password: x\n")
+
+        settings, problems = resolve(config, {})
+
+        assert settings is None
+        assert "no schedule" in problems
+
+    def test_no_locations_with_several_defined(self, make_config: ConfigFactory) -> None:
+        config = make_config(
+            "defaults:\n  schedule: '@daily'\nlocations:\n  a:\n    repository: /r\n    password: x\n"
+            "  b:\n    repository: /s\n    password: x\n"
+        )
+
+        _, problems = resolve(config, {})
+
+        assert "no locations" in problems
+
+    def test_unknown_and_duplicate_locations(self, make_config: ConfigFactory) -> None:
+        _, problems = resolve(make_config(), {"backup.locations": "local,nowhere"})
+        assert "label backup.locations: unknown location 'nowhere' (local, s3)" in problems
+
+        _, problems = resolve(make_config(), {"backup.locations": "local,local"})
+        assert "listed twice" in problems
+
+    def test_per_location_key_for_a_location_the_job_does_not_use(self, make_config: ConfigFactory) -> None:
+        _, problems = resolve(make_config(), {"backup.locations": "local", "backup.retention.s3": "daily=1"})
+
+        assert "label backup.retention.s3: 's3' is not one of the locations of this job" in problems
+
+    def test_unknown_label_and_invalid_value_name_the_label(self, make_config: ConfigFactory) -> None:
+        _, problems = resolve(make_config(), {"backup.schedul": "@daily", "backup.retention": "daily=x"})
+
+        assert "label backup.schedul: unknown key 'schedul'" in problems
+        assert "label backup.retention: daily has to be a whole number" in problems
+
+    def test_dump_conflicts(self, make_config: ConfigFactory) -> None:
+        config = make_config()
+
+        _, problems = resolve(config, {"backup.dump": "postgres", "backup.dump.command": "x"})
+        assert "can't be combined" in problems
+
+        _, problems = resolve(config, {"backup.dump": "postgres", "backup.paths": "/data"})
+        assert "a dump replaces the file backup" in problems
+
+        _, problems = resolve(config, {"backup.dump.restore": "psql"})
+        assert "only makes sense together with backup.dump" in problems
+
+    def test_dump_ignores_a_default_exclude(self, make_config: ConfigFactory) -> None:
+        settings, problems = resolve(make_config(env={"BACKUP_EXCLUDE": "*.tmp"}), {"backup.dump": "postgres"})
+
+        assert settings is not None, problems
+
+    def test_stop_with_needs_stop(self, make_config: ConfigFactory) -> None:
+        _, problems = resolve(make_config(), {"backup.stop.with": "app"})
+        assert "only used together with backup.stop=true" in problems
+
+        settings, _ = resolve(make_config(), {"backup.stop": "true", "backup.stop.with": "app"})
+        assert settings is not None
+
+    def test_invalid_name(self, make_config: ConfigFactory) -> None:
+        _, problems = resolve(make_config(), {"backup.name": "a b"})
+
+        assert "invalid name" in problems

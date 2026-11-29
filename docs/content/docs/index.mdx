@@ -9,7 +9,22 @@ One backup container per host backs up any number of other containers. Each cont
 labels: what to back up, when, where to, and what to run before and after. Backups are made with
 [restic](https://restic.net), so they are incremental, deduplicated and encrypted.
 
+## Why MauriceNino/backup?
+
+- **No 1:1 coupling.** One backup container serves the whole host. A container opts in with `backup.enable`, and nothing
+  is backed up unless it asks for it.
+- **Several [locations](configuration#locations).** A local directory, S3, B2, SFTP, a REST server or anything rclone
+  supports, each with its own retention and schedule.
+- **Settings merge key by key.** A container only sets what differs from the [defaults](configuration#defaults): the
+  database hourly, a file share nightly.
+- **Any Docker Compose setup.** Web apps, databases, home lab services or game servers. Everything a container needs is
+  spelled out in its [labels](labels), nothing depends on a particular image.
+- **Works behind a [Docker socket proxy](socket-proxy)** with a strict allowlist.
+
 <Callout type="warn">
   This project is under development and nothing is released yet. These docs grow together with the code, so they only
-  describe what already exists.
+  describe what already exists. Right now the tool reads and checks your configuration (`backup config`, `backup jobs`);
+  running backups, hooks, locations, restores, dumps and notifications arrive in the next versions.
 </Callout>
+
+Start with [Getting started](getting-started), then read how the [concepts](concepts) fit together.
