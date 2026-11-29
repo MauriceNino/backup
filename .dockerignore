@@ -1,0 +1,16 @@
+.venv
+.git
+.github
+.pytest_cache
+.ruff_cache
+docs
+examples
+tests
+*.md
+!README.md
+*.pyc
+__pycache__
+*.egg-info
+dist
+build
+node_modules

@@ -1,0 +1,59 @@
+<div align="center">
+  <h1>MauriceNino/backup</h1>
+
+  <p><b>A label-driven backup container for Docker hosts, built on restic.</b></p>
+
+  [![License](https://img.shields.io/badge/license-GPLv3-blue.svg)](LICENSE)
+  [![Python](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://www.python.org/downloads/)
+</div>
+
+---
+
+## Overview
+
+One backup container per host backs up any number of other containers. Each container describes its own backup with
+labels: what to back up, when, where to, and what to run before and after. Backups are made with
+[restic](https://restic.net), so they are incremental, deduplicated and encrypted, and can go to several locations (a
+local directory, S3, B2, SFTP, a REST server or anything rclone supports), each with its own retention and schedule.
+
+> **Status:** under development, nothing is released yet.
+
+## Getting Started
+
+A web app with a database, backed up to a local directory every night:
+
+```yaml
+services:
+  db:
+    image: postgres:17
+    labels:
+      backup.enable: "true"
+      backup.dump: postgres
+
+  app:
+    image: my-web-app:latest
+    volumes:
+      - uploads:/var/www/uploads
+    labels:
+      backup.enable: "true"
+
+  backup:
+    image: ghcr.io/mauricenino/backup:latest
+    environment:
+      BACKUP_SCHEDULE: "0 4 * * *"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - uploads:/sources/uploads:ro
+      - ./backups:/repos/local
+
+volumes:
+  uploads:
+```
+
+See the documentation in [`docs/`](docs) for all labels, locations and restore recipes.
+
+---
+
+> **AI usage:** Almost all of the code in this project is written by AI coding agents. I decide what gets built and how,
+> the agents write the implementation. I review every change before it goes in, and the code has to pass the linter,
+> type checker and test suite. The documentation is proofread by me.

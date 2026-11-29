@@ -1,0 +1,78 @@
+[build-system]
+requires = ["hatchling", "hatch-vcs"]
+build-backend = "hatchling.build"
+
+[project]
+name = "backup"
+dynamic = ["version"]
+description = "Label-driven backup container for Docker hosts, built on restic."
+readme = "README.md"
+license = "GPL-3.0-only"
+requires-python = ">=3.12"
+authors = [{ name = "MauriceNino" }]
+
+# Kept small on purpose, each one is added together with the feature that needs it
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.8",
+    "pyright>=1.1",
+]
+
+[project.scripts]
+backup = "backup.__main__:main"
+
+# The version comes from the Git tag (vMAJOR.MINOR.PATCH). Without .git (the Docker build), set
+# SETUPTOOLS_SCM_PRETEND_VERSION instead.
+[tool.hatch.version]
+source = "vcs"
+
+[tool.hatch.version.raw-options]
+git_describe_command = ["git", "describe", "--dirty", "--tags", "--long", "--match", "v[0-9]*"]
+# A checkout without tags or without .git still installs
+fallback_version = "0.0.0"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/backup"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "F",   # pyflakes
+    "I",   # isort
+    "UP",  # pyupgrade
+    "B",   # flake8-bugbear
+    "SIM", # flake8-simplify
+    "RUF", # ruff-specific
+    "N",   # pep8-naming
+    "ANN", # flake8-annotations
+    "ASYNC", # flake8-async
+    "S",   # flake8-bandit (security)
+    "T20", # flake8-print
+    "PT",  # flake8-pytest-style
+]
+ignore = [
+    "ANN401", # dynamically typed expressions (Any)
+    "S101",   # assert used (needed in tests)
+    "S311",   # pseudo-random generators (not crypto)
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["backup"]
+
+[tool.pyright]
+include = ["src"]
+pythonVersion = "3.12"
+typeCheckingMode = "strict"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["integration: needs Docker and the integration stack, deselect with -m 'not integration'"]
+addopts = "-m 'not integration'"

@@ -1,0 +1,15 @@
+---
+title: Introduction
+description: A label-driven backup container for Docker hosts, built on restic
+---
+
+Welcome to **MauriceNino/backup**.
+
+One backup container per host backs up any number of other containers. Each container describes its own backup with
+labels: what to back up, when, where to, and what to run before and after. Backups are made with
+[restic](https://restic.net), so they are incremental, deduplicated and encrypted.
+
+<Callout type="warn">
+  This project is under development and nothing is released yet. These docs grow together with the code, so they only
+  describe what already exists.
+</Callout>
