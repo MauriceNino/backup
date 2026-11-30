@@ -31,7 +31,9 @@ def prepare(example: Path, target: Path) -> str:
         flags=re.MULTILINE,
     )
     text = re.sub(
-        r"group_add:\n(?:\s+#[^\n]*\n)?\s+- '[^\n]*'", f"group_add:\n      - '{Path('/var/run/docker.sock').stat().st_gid}'", text
+        r"group_add:\n(?:\s+#[^\n]*\n)?\s+- '[^\n]*'",
+        f"group_add:\n      - '{Path('/var/run/docker.sock').stat().st_gid}'",
+        text,
     )
     (target / "docker-compose.yml").write_text(text)
     (target / "backup.yml").write_text((example / "backup.yml").read_text())
