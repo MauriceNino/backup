@@ -71,6 +71,10 @@ jobs:
         run: bun run build
         working-directory: docs
 
+      - name: Check links and anchors
+        run: bun run test:links
+        working-directory: docs
+
   integration-test:
     name: Integration Test
     needs: test

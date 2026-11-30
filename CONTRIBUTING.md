@@ -74,6 +74,10 @@ The documentation site in `docs/` is built with [Fumadocs](https://fumadocs.dev)
   ```bash
   cd docs && npm run test
   ```
+- **Check that no link or anchor is broken** (needs a build first, CI does this too):
+  ```bash
+  cd docs && npm run build && npm run test:links
+  ```
 
 ## Commit Message Guidelines
 
