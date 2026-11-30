@@ -22,8 +22,9 @@ from backup.docker.client import DockerSource, DockerUnavailableError
 from backup.errors import ConfigProblems
 from backup.healthcheck import problems as health_problems
 from backup.jobs import Job
+from backup.logs import setup_logging
 from backup.notify import Reporter, make_reporter
-from backup.render import render_config, render_jobs
+from backup.render import render_banner, render_config, render_jobs
 from backup.run import JobRunner, RunOutcome
 from backup.scheduler import Scheduler, Task
 from backup.state import StateStore
@@ -99,15 +100,6 @@ def cmd_jobs(env: Mapping[str, str]) -> int:
     return 1 if any(job.problems for job in jobs) else 0
 
 
-def _logging() -> None:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)-7s %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-        stream=sys.stderr,
-    )
-
-
 def _describe(outcome: RunOutcome) -> str:
     snapshot = f", snapshot {outcome.snapshot_id[:8]}" if outcome.snapshot_id else ""
     added = f", {outcome.data_added / 1024 / 1024:.1f} MiB added" if outcome.data_added is not None else ""
@@ -131,7 +123,8 @@ def cmd_serve(env: Mapping[str, str]) -> int:
     config = _load(env)
     if config is None:
         return 1
-    _logging()
+    style = setup_logging()
+    _err(render_banner(get_version(), config, datetime.now().astimezone(), style))
     for warning in config.warnings:
         log.warning(warning)
     try:
@@ -166,7 +159,7 @@ def cmd_serve(env: Mapping[str, str]) -> int:
 
     scheduler = Scheduler(config, state, lambda: discover_jobs(config, source), run_task, executor, stop, wake)
     threading.Thread(target=source.watch, args=(wake.set, stop), daemon=True).start()
-    log.info("backup %s started", get_version())
+    log.info("Ready, waiting for the jobs to become due", extra={"ok": True})
     try:
         scheduler.serve(lambda: datetime.now().astimezone(), time.monotonic)
     finally:
@@ -203,7 +196,7 @@ def cmd_run(env: Mapping[str, str], names: Sequence[str], everything: bool, loca
     if bool(names) == everything:
         _err("Name the jobs to run, or use --all.\n")
         return 2
-    _logging()
+    setup_logging()
     try:
         source = DockerSource(env)
         jobs = discover_jobs(config, source)
@@ -249,7 +242,7 @@ def cmd_check(env: Mapping[str, str], location: str | None) -> int:
     if location is not None and location not in config.locations:
         _err(f"Unknown location {location!r}. Locations: {', '.join(config.locations) or 'none'}\n")
         return 2
-    _logging()
+    setup_logging()
     cancel = threading.Event()
 
     def interrupt(_signum: int, _frame: object) -> None:
@@ -288,7 +281,7 @@ def cmd_data(command: str, args: argparse.Namespace, env: Mapping[str, str]) -> 
     config = _load(env)
     if config is None:
         return 1
-    _logging()
+    setup_logging()
     cancel = threading.Event()
 
     def interrupt(_signum: int, _frame: object) -> None:

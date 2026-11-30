@@ -21,6 +21,7 @@ from typing import Literal
 from backup.config.model import GlobalConfig
 from backup.config.types import Schedule
 from backup.jobs import Job
+from backup.logs import align
 from backup.state import StateStore
 
 log = logging.getLogger("backup")
@@ -155,17 +156,45 @@ class Scheduler:
                 log.error("Job %s has problems and isn't scheduled: %s", job.name, "; ".join(job.problems))
         tasks = desired_tasks(jobs, self._config)
         added, removed = self._plan.update(tasks, now)
-        for task in added:
-            next_run = self._plan.next_run(task)
-            log.info(
-                "Scheduled %s: %s, next run %s",
-                task,
-                self._plan.schedule(task),
-                next_run.strftime("%Y-%m-%d %H:%M") if next_run else "-",
-            )
+        self._announce(added)
         for task in removed:
             log.info("%s is no longer scheduled", str(task).capitalize())
         self._sync_state(tasks, now)
+
+    def _row(self, what: str, task: Task) -> tuple[str, str, str]:
+        schedule = self._plan.schedule(task)
+        text = str(schedule) if schedule else "-"
+        if schedule is not None and schedule.interval:
+            text = f"every {text.removeprefix('@every').strip()}"
+        next_run = self._plan.next_run(task)
+        return what, text, f"next {next_run.strftime('%a %Y-%m-%d %H:%M') if next_run else '-'}"
+
+    def _announce(self, added: list[Task]) -> None:
+        """Log the new tasks under a heading per section: a line for each job (or location), with a line under it for
+        every location it backs up to (or every schedule it has)."""
+        new = set(added)
+        backups = sorted({task.name for task in added if task.kind in ("job", "location")})
+        if backups:
+            log.info("Scheduled backups", extra={"heading": True})
+        for name in backups:
+            job = self._jobs.get(name)
+            locations = job.settings.locations if job and job.settings else ()
+            rows: list[tuple[str, str, str]] = []
+            # In the order of the locations of the job, the ones the job's own schedule covers too
+            for location in locations:
+                task = Task("location", name, location.name) if location.own_schedule else Task("job", name)
+                if task in new:
+                    rows.append(self._row(f"to {location.name}", task))
+            if rows:
+                log.info("%s", "\n".join([f"[{name}]", *align(rows)]), extra={"rows": rows})
+        maintenance = sorted({task.name for task in added if task.kind in ("prune", "check")})
+        if maintenance:
+            log.info("Scheduled maintenance", extra={"heading": True})
+        for name in maintenance:
+            rows = [
+                self._row(t.kind, t) for t in sorted(added, key=str) if t.name == name and t.kind in ("prune", "check")
+            ]
+            log.info("%s", "\n".join([f"[{name}]", *align(rows)]), extra={"rows": rows})
 
     def _sync_state(self, tasks: Mapping[Task, Schedule], now: datetime) -> None:
         intervals = {task: interval_seconds(schedule, now) for task, schedule in tasks.items()}

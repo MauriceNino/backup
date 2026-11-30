@@ -4,6 +4,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from backup.config.model import GlobalConfig
 from backup.config.types import Schedule
 from backup.jobs import Job, build_jobs
@@ -255,6 +257,31 @@ class TestScheduler:
         assert Task("check", "b2") in started
         assert Task("prune", "b2") not in started
         assert Task("prune", "b2") in scheduler.tick(datetime(2027, 1, 1, 0, 0, 1, tzinfo=UTC))
+
+    def test_announces_every_location_under_headings(
+        self, make_config: ConfigFactory, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        config = make_config(YAML)
+        jobs = jobs_for(config, "@daily", extra={"backup.locations": "local,s3,b2"})
+        scheduler = make_scheduler(config, tmp_path, jobs, [])
+        with caplog.at_level("INFO", logger="backup"):
+            scheduler.refresh(T0)
+
+        messages = [record.getMessage() for record in caplog.records]
+        assert messages[0] == "Scheduled backups"
+        # a line per location in the order of the job, the ones without a schedule of their own on the job's
+        assert messages[1].splitlines() == [
+            "[c0]",
+            "to local   @daily      next Tue 2026-12-01 00:00",
+            "to s3      0 3 * * *   next Tue 2026-12-01 03:00",
+            "to b2      @daily      next Tue 2026-12-01 00:00",
+        ]
+        assert messages[2] == "Scheduled maintenance"
+        assert messages[3].splitlines() == [
+            "[b2]",
+            "check   @weekly    next Sun 2026-12-06 00:00",
+            "prune   @monthly   next Tue 2026-12-01 00:00",
+        ]
 
     def test_state_gets_the_intervals(self, make_config: ConfigFactory, tmp_path: Path) -> None:
         config = make_config(YAML)

@@ -369,7 +369,7 @@ class JobRunner:
                     progress.done(location, error="interrupted" if self._cancel.is_set() else str(error))
                     continue
                 progress.done(location)
-                log.info("[%s] copied to %s", name, location.name)
+                log.info("[%s] copied to %s", name, location.name, extra={"ok": True})
         elif plan.copies:
             names = ", ".join(loc.name for loc in plan.copies)
             log.warning("[%s] not copying to %s: nothing was saved to %s", name, names, plan.primary.name)
@@ -401,11 +401,12 @@ class JobRunner:
 
         finished = datetime.now().astimezone()
         log.log(
-            logging.INFO if result != "failure" else logging.ERROR,
+            {"success": logging.INFO, "warning": logging.WARNING}.get(result, logging.ERROR),
             "[%s] finished: %s in %.1fs",
             name,
             result,
             (finished - started).total_seconds(),
+            extra={"ok": result == "success"},
         )
         first = next((s for s in progress.snapshots.values()), None)
         return RunOutcome(
@@ -488,7 +489,13 @@ class JobRunner:
                 progress.done(location, warning=f"the snapshot is incomplete: {saved.warning}")
             else:
                 progress.done(location)
-                log.info("[%s] snapshot %s saved to %s", name, (saved.snapshot_id or "?")[:8], location.name)
+                log.info(
+                    "[%s] snapshot %s saved to %s",
+                    name,
+                    (saved.snapshot_id or "?")[:8],
+                    location.name,
+                    extra={"ok": True},
+                )
 
     # Maintenance
 
@@ -517,7 +524,7 @@ class JobRunner:
         if error:
             log.error("%s of %s failed: %s", kind, location, error)
         elif not skipped:
-            log.info("%s of %s finished", kind, location)
+            log.info("%s of %s finished", kind, location, extra={"ok": True})
         if not skipped:
             self._record_maintenance(kind, location, result, error)
             if self._reporter is not None:

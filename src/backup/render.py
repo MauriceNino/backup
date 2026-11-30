@@ -10,6 +10,7 @@ from backup.config.model import GlobalConfig, LocationConfig
 from backup.config.resolve import JobSettings
 from backup.config.types import Schedule
 from backup.jobs import Job
+from backup.logs import BOLD, CYAN, DIM, Style
 from backup.state import JobState
 
 MASK = "****"
@@ -178,6 +179,35 @@ def render_config(config: GlobalConfig, jobs: Sequence[Job] | None, docker_error
     for warning in config.warnings:
         text += f"\nWARNING {warning}"
     return text.rstrip("\n") + "\n"
+
+
+def render_banner(version: str, config: GlobalConfig, now: datetime, style: Style | None = None) -> str:
+    """The header printed when `backup serve` starts: the version and the settings that matter at a glance."""
+    style = style or Style()
+    rule = style.paint(style.rule * 64, DIM)
+    urls = len(config.notification_urls.value)
+    notifications = (
+        f"{urls} {'URL' if urls == 1 else 'URLs'}, on {_list(config.notify_on.value)}" if urls else "not configured"
+    )
+    offset = now.strftime("%z")
+    rows = [
+        ("Config file", config.config_file or "none, labels and environment only"),
+        ("State", config.state_dir.value),
+        ("Locations", _list(list(config.locations))),
+        ("Concurrency", f"{config.concurrency.value} {'job' if config.concurrency.value == 1 else 'jobs'} at a time"),
+        ("Notifications", notifications),
+        ("Time zone", f"{now.tzname() or 'local'} (UTC{offset[:3]}:{offset[3:]})"),
+    ]
+    width = max(len(label) for label, _ in rows)
+    lines = [
+        rule,
+        "  " + style.paint(f"backup {version}", BOLD, CYAN),
+        "  " + style.paint("Label-driven backups for Docker hosts, powered by restic", DIM),
+        rule,
+        *(f"  {style.paint(label.ljust(width), DIM)}    {value}" for label, value in rows),
+        rule,
+    ]
+    return "\n".join(lines) + "\n"
 
 
 def next_run_text(schedule: Schedule, now: datetime) -> str:
