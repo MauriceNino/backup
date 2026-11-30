@@ -189,3 +189,78 @@ def test_cli_wires_the_data_commands(capsys: pytest.CaptureFixture[str]) -> None
     assert "Unknown location 'zz'" in capsys.readouterr().err
     assert main(["snapshots"], env) == 1
     assert "The configuration is invalid" in capsys.readouterr().err
+
+
+def test_rerun_command_uses_the_service_and_keeps_folder_names_apart() -> None:
+    first = Mount("volume", "/sources/data", "", "a_data", True)
+    second = Mount("bind", "/mnt/other/data", "/srv/data", None, True)
+    snapshot = SnapshotInfo(
+        "b" * 64,
+        datetime(2026, 11, 30, 4, 0, tzinfo=UTC),
+        ("job:shop", source_tag("/sources/data", "/a"), source_tag("/mnt/other/data/x", "/b")),
+        ("/sources/data", "/mnt/other/data/x"),
+        1,
+        "local",
+    )
+    current = {
+        "/a": Source("/a", "/sources/data", first, writable=False),
+        "/b": Source("/b", "/mnt/other/data/x", second, writable=False),
+    }
+    plan = plan_restore(snapshot, [], stamp="s", node_type=lambda _f: "dir", current=current)
+    args = RestoreArguments("shop", "latest", None, [], None, True, False, False, False)
+
+    command = _rerun_command(plan, args, "backups")
+
+    assert "-v a_data:/writable/data:rw -v /srv/data:/writable/data-2:rw backups restore shop" in command
+
+
+class TestReadOnlyRestore:
+    def restore(
+        self, monkeypatch: pytest.MonkeyPatch, source: Source, *, dry_run: bool, capsys: pytest.CaptureFixture[str]
+    ) -> tuple[int, str]:
+        from types import SimpleNamespace
+
+        monkeypatch.setattr(cli_data.Repository, "snapshots", lambda self, job=None: [SNAPSHOT])  # pyright: ignore[reportUnknownLambdaType]
+        monkeypatch.setattr(cli_data.Repository, "node_type", lambda self, snapshot, path: "dir")  # pyright: ignore[reportUnknownLambdaType]
+        fake = SimpleNamespace(
+            name="shop",
+            target=SimpleNamespace(name="shop-app-1", running=True),
+            problems=(),
+            mounts=SimpleNamespace(sources=(source,)),
+            settings=object(),
+        )
+        monkeypatch.setattr(cli_data, "_own_service", lambda _d: "backups")
+        discovery = Discovery(None, [fake])  # pyright: ignore[reportArgumentType]
+        monkeypatch.setattr(cli_data, "try_discover", lambda _c, _e: discovery)
+        code = TestRunDataCommand().run(
+            "restore", load_global_config(ENV), job="shop", snapshot="latest", location="a", path=["/var/www/up"],
+            to=None, in_place=True, yes=True, dry_run=dry_run, no_keep=False,
+        )  # fmt: skip
+        captured = capsys.readouterr()
+        return code, captured.out + captured.err
+
+    def test_a_read_only_mount_prints_the_one_off_command_also_for_a_dry_run(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        source = Source("/var/www/up", "/sources/up", Mount("volume", "/sources/up", "", "shop_up", True), False)
+
+        for dry_run in (False, True):
+            code, text = self.restore(monkeypatch, source, dry_run=dry_run, capsys=capsys)
+
+            assert code == 1
+            assert "mounts /sources/up read-only" in text
+            assert "docker compose run --rm --use-aliases -v shop_up:/writable/up:rw backups restore shop" in text
+            assert "Dry run, nothing was changed" not in text
+
+    def test_a_mount_the_container_itself_has_read_only_is_not_worked_around(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        mount = Mount("volume", "/sources/up", "", "shop_up", False)
+        source = Source("/var/www/up", "/sources/up", mount, writable=False, target_read_only=True)
+
+        code, text = self.restore(monkeypatch, source, dry_run=False, capsys=capsys)
+
+        assert code == 1
+        assert "/var/www/up read-only itself" in text
+        assert "docker compose run" not in text
+

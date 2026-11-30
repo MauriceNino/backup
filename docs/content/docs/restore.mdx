@@ -109,21 +109,34 @@ stopped and the message says so, since starting an app on half-restored data is 
   stopped: containers that depend on it keep running (`backup.stop.with` is not used for restores).
 </Callout>
 
-### When the mount is read-only
+### Read-only and read-write mounts
 
-The data is mounted read-only into the backup container, as it should be. An in-place restore needs it writable, and the
-command says so and prints the one that works: a one-off container that mounts the same data a second time, writable.
+Mount the data read-only (`:ro`), which is what the examples do and the recommended setup: a backup container that can't
+write can't damage the data you are protecting, whatever goes wrong. An in-place restore is the one thing that needs
+write access, and it works either way:
+
+- **The mount is read-write.** The restore just runs (after its confirmation).
+- **The mount is read-only.** Nothing is touched. The command stops and prints a one-off command that does the same
+  restore in a container where the data is mounted a second time, writable. A dry run (`--dry-run`) says the same, so
+  you find out before you need it.
 
 ```text
 The backup container mounts /sources/uploads read-only, so it can't restore into it. Run the restore in a one-off
-container where the mounts are writable:
+container where the mounts are writable, from the folder of your Compose file:
 
   docker compose run --rm --use-aliases -v shop_uploads:/writable/uploads:rw backup restore shop-app e286b073 --in-place
+
+(Or mount the data read-write in the backup container, then this command restores right away.)
 ```
 
 Run it as printed. A writable mount of the same data is preferred over a read-only one, which is why it works while the
 Compose file keeps its `:ro`. `--use-aliases` lets the socket proxy recognize the one-off container as the backup
 container. Nothing else changes: it uses the same configuration, state and repositories.
+
+<Callout>
+  If the container itself mounts the data read-only, there is nothing to work around: an in-place restore refuses and
+  suggests `--to` instead. Backups are not affected by any of this.
+</Callout>
 
 ## Recipes
 

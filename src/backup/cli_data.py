@@ -235,20 +235,29 @@ def cmd_restic(config: GlobalConfig, location: str, args: Sequence[str]) -> int:
 WRITABLE_MOUNTS = "/writable"
 
 
-def _rerun_command(plan: RestorePlan, args: "RestoreArguments") -> str:
+def _rerun_command(plan: RestorePlan, args: "RestoreArguments", service: str = "backup") -> str:
     """The command that does the same restore in a one-off container that mounts the data a second time, writable. The
     mounts of the Compose file can't be changed with `-v` (`:ro` stays), so the data is mounted somewhere else as well,
-    and `--use-aliases` lets the socket proxy recognize the container."""
+    and `--use-aliases` lets the socket proxy recognize the container. `service` is the Compose service of the backup
+    container."""
     mounts: dict[str, str] = {}
+    names: set[str] = set()
     for item in plan.items:
         source = item.source
-        if source is not None and not source.writable:
+        if source is not None and not source.writable and source.local_mount.destination not in mounts:
             local = source.local_mount
             origin = local.name if local.kind == "volume" else local.source
-            mounts[local.destination] = f"{origin}:{WRITABLE_MOUNTS}/{posixpath.basename(local.destination)}:rw"
+            # Two mounts can end in the same folder name
+            base = posixpath.basename(local.destination.rstrip("/")) or "root"
+            name, number = base, 1
+            while name in names:
+                number += 1
+                name = f"{base}-{number}"
+            names.add(name)
+            mounts[local.destination] = f"{origin}:{WRITABLE_MOUNTS}/{name}:rw"
     parts = ["docker", "compose", "run", "--rm", "--use-aliases"]
     parts += [arg for mount in mounts.values() for arg in ("-v", mount)]
-    parts += ["backup", "restore", args.job, args.snapshot, "--in-place"]
+    parts += [service, "restore", args.job, args.snapshot, "--in-place"]
     if args.location:
         parts += ["--location", args.location]
     for path in args.paths:
@@ -273,6 +282,39 @@ class RestoreArguments:
     ) -> None:
         self.job, self.snapshot, self.location, self.paths = job, snapshot, location, list(paths)
         self.to, self.in_place, self.yes, self.dry_run, self.no_keep = to, in_place, yes, dry_run, no_keep
+
+
+def _own_service(discovery: Discovery) -> str:
+    """The Compose service of the backup container, for the command that is printed. `backup` if it can't be told."""
+    if discovery.source is None:
+        return "backup"
+    try:
+        own, _ = discovery.source.own()
+    except Exception:
+        return "backup"
+    return own.service if own is not None and own.service else "backup"
+
+
+def _read_only_problem(plan: RestorePlan, args: "RestoreArguments", discovery: Discovery) -> str | None:
+    """Why an in-place restore can't write, with what to do about it. None when every mount is writable."""
+    blocked = not_writable(plan)
+    if not blocked:
+        return None
+    by_target = [s for s in blocked if s.target_read_only]
+    if by_target:
+        paths = ", ".join(sorted({s.target_path for s in by_target}))
+        return (
+            f"The container mounts {paths} read-only itself, so it is not meant to be written to and a restore in "
+            "place won't touch it. Restore into a directory with --to instead and copy what you need."
+        )
+    mounts = ", ".join(sorted({s.local_mount.destination for s in blocked}))
+    return (
+        f"The backup container mounts {mounts} read-only, so it can't restore into it. "
+        "Run the restore in a one-off container where the mounts are writable, from the folder of your Compose "
+        "file:\n\n"
+        f"  {_rerun_command(plan, args, _own_service(discovery))}\n\n"
+        "(Or mount the data read-write in the backup container, then this command restores right away.)"
+    )
 
 
 def _confirm(question: str, yes: bool) -> None:
@@ -328,19 +370,16 @@ def cmd_restore(config: GlobalConfig, discovery: Discovery, args: RestoreArgumen
     stop = bool(args.in_place and job and job.target and job.target.running)
     for line in describe_plan(plan, target_name, name, stop):
         _out(line + "\n")
+    if args.in_place:
+        # Also for a dry run: it should say what the real thing would do, and that includes failing here
+        blocker = _read_only_problem(plan, args, discovery)
+        if blocker:
+            raise CommandFailedError(blocker)
     if args.dry_run:
         _out("Dry run, nothing was changed.\n")
         return 0
 
     if args.in_place:
-        blocked = not_writable(plan)
-        if blocked:
-            mounts = ", ".join(sorted({s.local_mount.destination for s in blocked}))
-            raise CommandFailedError(
-                f"The backup container mounts {mounts} read-only, so it can't restore into it. "
-                "Run the restore in a one-off container where the mounts are writable:\n\n"
-                f"  {_rerun_command(plan, args)}"
-            )
         what = "DELETED, not kept" if args.no_keep else "moved aside"
         _confirm(
             f"This replaces the current data of {target_name} with the snapshot; what is there now is {what}.", args.yes

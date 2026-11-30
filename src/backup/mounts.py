@@ -22,6 +22,8 @@ class Source:
     local_mount: Mount
     # Writable in both, which an in-place restore needs
     writable: bool
+    # The container itself mounts it read-only: no mount of the backup container can change that
+    target_read_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -112,6 +114,12 @@ def plan_mounts(target_mounts: Sequence[Mount], own_mounts: Sequence[Mount], pat
         inside = _within(path, target_mount.destination) or ""
         local_path = posixpath.join(base, inside) if inside else base
         sources.append(
-            Source(path, local_path, local_mount, writable=not local_mount.read_only and not target_mount.read_only)
+            Source(
+                path,
+                local_path,
+                local_mount,
+                writable=not local_mount.read_only and not target_mount.read_only,
+                target_read_only=target_mount.read_only,
+            )
         )
     return MountPlan(tuple(sources), tuple(problems))
