@@ -65,6 +65,53 @@ changed. The `-allowfrom` flag is the name of the backup container's Compose ser
   and `start` are used by `backup.stop` and by restoring in place.
 </Callout>
 
+## A stricter variant
+
+If only a few containers have hooks or dumps, name them. Everything else on the host can't be exec'd into, even if the
+backup container is compromised. Leave out `stop|start` if you don't use `backup.stop` or in-place restores:
+
+```yaml
+command:
+  - '-allowfrom=backup'
+  - '-listenip=0.0.0.0'
+  - '-allowGET=^(/v[0-9.]+)?/(version|containers/json|containers/[a-zA-Z0-9_.-]+/json|events|exec/[a-f0-9]+/json)$$'
+  - '-allowPOST=^(/v[0-9.]+)?/(containers/(shop-db-1|shop-web-1)/exec|exec/[a-f0-9]+/start)$$'
+```
+
+A complete setup is in the [`socket-proxy-strict` example](examples).
+
+## What the socket allows
+
+The Docker socket is root on the host: whoever can talk to it unrestricted can start a container that mounts `/` and
+read or change anything. Read access alone (`GET`) already shows the environment variables of every container, which
+often hold passwords. The proxy above keeps the backup container to listing and inspecting containers, and running
+commands in, stopping and starting them. It can't create containers, change images, volumes or networks, or read logs. A
+compromised backup container can still read what it mounts (your data, which is the point) and the credentials of your
+locations, so keep the repositories' passwords in Docker secrets and give each location its own credentials.
+
+## Running as a fixed user
+
+The image runs as root, because backups have to read files of any owner, and the data is mounted read-only anyway. If
+all the data you back up is readable by one user, you can run the container as that user:
+
+```yaml
+backup:
+  image: ghcr.io/mauricenino/backup:latest
+  user: '1000:1000'
+  group_add:
+    - '999' # only for mounting the Docker socket directly
+  volumes:
+    - backup-state:/state
+    - backup-cache:/cache
+```
+
+Then:
+
+- The `/state` and `/cache` volumes have to be writable for that user. A new named volume is created with the owner of
+  the image's directory, so `chown` it once: `docker run --rm -v backup-state:/state alpine chown 1000:1000 /state`.
+- Local repositories (`/repos/...`) and the restore directory have to be writable by the user too.
+- Restoring in place can only write what the user is allowed to write, and files get the user's ownership.
+
 ## Why not tecnativa/docker-socket-proxy
 
 Its exec switch (`POST=1`) also allows creating containers, which is root on the host, so it isn't a real restriction

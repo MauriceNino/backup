@@ -60,7 +60,12 @@ volumes:
   uploads:
 ```
 
-See the documentation in [`docs/`](docs) for all labels, locations and restore recipes.
+See the [documentation](https://mauricenino.github.io/backup/) for all labels, locations and restore recipes, and
+[`examples/`](examples) for complete setups (web app and Postgres, Nextcloud, Vaultwarden, a Minecraft network and more).
+
+## License
+
+[GPL-3.0](LICENSE)
 
 ---
 

@@ -44,7 +44,7 @@ We use [Pyright](https://github.com/microsoft/pyright) in strict mode.
   ```
 
 ### Testing
-We use [pytest](https://docs.pytest.org/) for our test suite. Tests marked `integration` need Docker and are skipped by
+We use [pytest](https://docs.pytest.org/) for our test suite. Tests marked `integration` need Docker and restic and are skipped by
 default.
 
 - **Run all unit tests**:
@@ -55,10 +55,13 @@ default.
   ```bash
   uv run pytest tests/test_resolve.py
   ```
-- **Run the integration tests**:
+- **Run the integration tests** (restic has to be on the `PATH`, and the image has to be built):
   ```bash
+  docker build -t backup:dev .
   uv run pytest -m integration
   ```
+  They start a Compose stack (a strict socket proxy, Postgres and a REST server) and check every example in
+  `examples/`. `BACKUP_IMAGE` picks another image.
 
 ### Docs
 The documentation site in `docs/` is built with [Fumadocs](https://fumadocs.dev).
@@ -158,7 +161,7 @@ update one, change the version and both checksums (from `SHA256SUMS` on the rele
   - `scheduler.py`, `locks.py`, `state.py`, `healthcheck.py`: When tasks are due, who may use a location right now (runs
     share it, prune and check need it alone), what is remembered between runs, and the health.
 - `tests/`: Test suite using `pytest`.
-- `examples/`: Docker Compose examples, one per feature or stack.
+- `examples/`: Docker Compose examples, one per feature or stack. The integration tests check that each one is valid.
 - `docs/`: Documentation site (built with Next.js/Fumadocs).
 
 ## Pull Request Process

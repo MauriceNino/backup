@@ -1,0 +1,58 @@
+# Notifications through Apprise (any of 100+ services) and a ping of a healthchecks.io check, which tells you when a
+# backup does NOT happen. The notification URLs hold tokens, so they come from a secret file.
+name: notifications
+
+services:
+  app:
+    image: my-web-app:latest
+    volumes:
+      - uploads:/var/www/uploads
+    labels:
+      backup.enable: 'true'
+      backup.ping: https://hc-ping.com/your-uuid
+
+  backup:
+    image: ghcr.io/mauricenino/backup:latest
+    environment:
+      DOCKER_HOST: tcp://socket-proxy:2375
+      BACKUP_NOTIFICATIONS_URLS_FILE: /run/secrets/notification-urls
+      BACKUP_NOTIFICATIONS_ON: failure,warning
+    volumes:
+      - ./backup.yml:/config/backup.yml:ro
+      - uploads:/sources/uploads:ro
+      - ./backups:/repos/local
+      - backup-state:/state
+    secrets:
+      - restic-password
+      - notification-urls
+    networks:
+      - default
+      - docker-socket
+
+  socket-proxy:
+    image: wollomatic/socket-proxy:1
+    group_add:
+      - '999' # stat -c %g /var/run/docker.sock
+    command:
+      - '-allowfrom=backup'
+      - '-listenip=0.0.0.0'
+      - '-allowGET=^(/v[0-9.]+)?/(version|containers/json|containers/[a-zA-Z0-9_.-]+/json|events|exec/[a-f0-9]+/json)$$'
+      - '-allowPOST=^(/v[0-9.]+)?/(containers/[a-zA-Z0-9_.-]+/(exec|stop|start)|exec/[a-f0-9]+/start)$$'
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - docker-socket
+
+secrets:
+  restic-password:
+    file: ./restic-password.txt # openssl rand -base64 32 > restic-password.txt
+  notification-urls:
+    file: ./notification-urls.txt # one line, comma-separated: discord://id/token,ntfy://ntfy.sh/my-backups
+
+volumes:
+  uploads:
+  backup-state:
+
+networks:
+  docker-socket:
+    internal: true

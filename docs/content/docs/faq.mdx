@@ -1,0 +1,54 @@
+---
+title: FAQ
+description: Passwords, moving hosts, design choices and how this compares to other tools
+---
+
+## What if I lose the restic password?
+
+The backups can't be read, by anyone. restic encrypts everything with it and there is no recovery. Keep a copy outside
+of the host (a password manager, a printed sheet), and test it: `backup restore JOB --dry-run` reads the repository and
+proves that the password works. A location can have its own password, so losing one doesn't lose the others.
+
+## How do I move to a new host?
+
+Start the backup container on the new host with the same `backup.yml` (or `BACKUP_LOCATION_*` variables) and the same
+passwords, and the repositories are picked up where they are: snapshots, retention and deduplication continue. To get
+the data back, see [a new host](restore#a-new-host-disaster-recovery). The state volume isn't needed, it only holds the
+results of the last runs.
+
+## Why do I have to mount the data into the backup container?
+
+Reading the data of another container needs either a mount, or a helper container created with `--volumes-from`.
+Creating containers needs rights that are root on the host, and the whole point of the [socket proxy](socket-proxy) is
+that the backup container doesn't have them. An explicit mount is one line, can be read-only, and the backup container
+tells you the exact line when one is missing.
+
+## Can I back up a container's own file system?
+
+No, only volumes and bind mounts. Put the data you care about on a volume.
+
+## Can one container have a database dump and its files backed up?
+
+Not with one job: a dump replaces the file backup of its container. For an app with a database and uploads (Vaultwarden
+attachments, for example), run the database as its own container with `backup.dump`, or use `backup.stop` and back up
+the files while the app is stopped. See the [`vaultwarden` example](examples).
+
+## How does this compare to other tools?
+
+- **[stack-back](https://github.com/lawndoc/stack-back):** also restic and labels on containers. Compared to it, this
+  tool has several locations with their own retention and schedule, hooks in the middle of the run, restores with the
+  paths of the container, notifications and a health check, and works behind a restricted socket proxy.
+- **[offen/docker-volume-backup](https://github.com/offen/docker-volume-backup):** archives (tar) of volumes, one backup
+  container per set of volumes, no deduplication or encryption by restic. Good for simple, small setups.
+- **[resticker](https://github.com/djmaze/resticker):** restic on a cron schedule for the paths you mount into it. No
+  discovery, hooks or labels, so every container is configured in the backup container.
+
+## Why restic?
+
+Incremental, deduplicated and encrypted backups to almost any storage are restic's job, and it is well tested. This tool
+runs it as a program, it doesn't reimplement it, so every repository can also be used with restic itself
+(`backup restic LOCATION ...`).
+
+## Does it work without Docker?
+
+Not for backing up. Restoring needs no Docker, see above.

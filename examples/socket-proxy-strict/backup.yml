@@ -1,0 +1,9 @@
+defaults:
+  schedule: '0 4 * * *'
+  retention:
+    daily: 7
+
+locations:
+  local:
+    repository: /repos/local
+    password_file: /run/secrets/restic-password

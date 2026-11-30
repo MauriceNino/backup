@@ -78,6 +78,7 @@ ignore = [
     "S106",
     "S603", # subprocess with fixed commands
     "S607",
+    "S608", # SQL in test commands
 ]
 
 [tool.ruff.lint.isort]

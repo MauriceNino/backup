@@ -46,13 +46,6 @@ jobs:
       - name: Run tests
         run: uv run pytest
 
-      # The tests that run a real restic against a temporary repository
-      - name: Install restic
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends restic
-
-      - name: Run integration tests
-        run: uv run pytest -m integration
-
   docs:
     name: Docs
     runs-on: ubuntu-latest
@@ -78,8 +71,8 @@ jobs:
         run: bun run build
         working-directory: docs
 
-  smoke-test:
-    name: Smoke Test
+  integration-test:
+    name: Integration Test
     needs: test
     runs-on: ubuntu-latest
     permissions:
@@ -95,19 +88,43 @@ jobs:
         with:
           context: .
           load: true
-          tags: backup:smoke
+          tags: backup:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
       - name: Check the binaries
         run: |
-          docker run --rm backup:smoke --version
-          docker run --rm --entrypoint restic backup:smoke version
-          docker run --rm --entrypoint rclone backup:smoke version
+          docker run --rm backup:ci --version
+          docker run --rm --entrypoint restic backup:ci version
+          docker run --rm --entrypoint rclone backup:ci version
+
+      # The tests that call restic directly use the one from the image, so the version is the one that is shipped
+      - name: Take restic from the image
+        run: |
+          id=$(docker create backup:ci)
+          sudo docker cp "$id:/usr/local/bin/restic" /usr/local/bin/restic
+          docker rm "$id"
+          restic version
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: uv sync --all-extras --dev
+
+      # restic against real repositories, then a Compose stack with a strict socket proxy, Postgres and a REST server,
+      # and every example of the repository
+      - name: Run integration tests
+        run: uv run pytest -m integration
+        env:
+          BACKUP_IMAGE: backup:ci
 
   deploy-image:
     name: Build & Push
-    needs: [test, smoke-test]
+    needs: [test, integration-test]
     runs-on: ubuntu-latest
     permissions:
       contents: read

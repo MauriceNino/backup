@@ -1,0 +1,59 @@
+# Vaultwarden keeps its data in a SQLite database. It is backed up online with SQLite's backup API, so there is no
+# downtime and nothing has to be installed in the container.
+# Only the database is in the dump: attachments, Sends and the keys in /data aren't. Back up a Vaultwarden that uses
+# them with backup.stop (a file backup) instead of backup.dump.
+name: vault
+
+services:
+  vaultwarden:
+    image: vaultwarden/server:latest
+    volumes:
+      - ./data:/data
+    labels:
+      backup.enable: 'true'
+      backup.dump: sqlite:/data/db.sqlite3
+      backup.schedule: '@every 6h'
+
+  backup:
+    image: ghcr.io/mauricenino/backup:latest
+    environment:
+      DOCKER_HOST: tcp://socket-proxy:2375
+    volumes:
+      - ./backup.yml:/config/backup.yml:ro
+      # The SQLite file is read through this mount
+      - ./data:/sources/vaultwarden:ro
+      - ./backups:/repos/local
+      - backup-state:/state
+      - backup-cache:/cache
+    secrets:
+      - restic-password
+    networks:
+      - default
+      - docker-socket
+
+  # Gives the backup container only the Docker API calls it needs, see "Docker socket proxy" in the docs
+  socket-proxy:
+    image: wollomatic/socket-proxy:1
+    group_add:
+      - '999' # stat -c %g /var/run/docker.sock
+    command:
+      - '-allowfrom=backup'
+      - '-listenip=0.0.0.0'
+      - '-allowGET=^(/v[0-9.]+)?/(version|containers/json|containers/[a-zA-Z0-9_.-]+/json|events|exec/[a-f0-9]+/json)$$'
+      - '-allowPOST=^(/v[0-9.]+)?/(containers/[a-zA-Z0-9_.-]+/(exec|stop|start)|exec/[a-f0-9]+/start)$$'
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - docker-socket
+
+secrets:
+  restic-password:
+    file: ./restic-password.txt # openssl rand -base64 32 > restic-password.txt
+
+volumes:
+  backup-state:
+  backup-cache:
+
+networks:
+  docker-socket:
+    internal: true

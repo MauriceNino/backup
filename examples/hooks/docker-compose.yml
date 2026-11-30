@@ -1,0 +1,64 @@
+# Commands around the backup. pre runs before it (a failing one stops the run), post right after the snapshot (it
+# runs even when the backup failed), final at the very end with the result of the whole run.
+name: hooks
+
+services:
+  app:
+    image: my-web-app:latest
+    volumes:
+      - uploads:/var/www/uploads
+    labels:
+      backup.enable: 'true'
+      backup.pre: |
+        # Stop writes while the snapshot is taken
+        my-app maintenance on
+        # Only logged if it fails, the backup goes on
+        [on-error=continue] my-app announce "Backup starting"
+      backup.post: |
+        # Runs after the snapshot, whatever happened
+        my-app maintenance off
+      backup.final: |
+        # Only when something went wrong, from the backup container (it has curl and the environment below)
+        [in=backup, when=failure+warning, timeout=30s] curl -fsS -d "Backup of $$BACKUP_JOB: $$BACKUP_RESULT ($$BACKUP_ERROR)" "$$WEBHOOK_URL"
+
+  backup:
+    image: ghcr.io/mauricenino/backup:latest
+    environment:
+      DOCKER_HOST: tcp://socket-proxy:2375
+      WEBHOOK_URL: https://ntfy.example.com/backups
+    volumes:
+      - ./backup.yml:/config/backup.yml:ro
+      - uploads:/sources/uploads:ro
+      - ./backups:/repos/local
+      - backup-state:/state
+    secrets:
+      - restic-password
+    networks:
+      - default
+      - docker-socket
+
+  socket-proxy:
+    image: wollomatic/socket-proxy:1
+    group_add:
+      - '999' # stat -c %g /var/run/docker.sock
+    command:
+      - '-allowfrom=backup'
+      - '-listenip=0.0.0.0'
+      - '-allowGET=^(/v[0-9.]+)?/(version|containers/json|containers/[a-zA-Z0-9_.-]+/json|events|exec/[a-f0-9]+/json)$$'
+      - '-allowPOST=^(/v[0-9.]+)?/(containers/[a-zA-Z0-9_.-]+/(exec|stop|start)|exec/[a-f0-9]+/start)$$'
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - docker-socket
+
+secrets:
+  restic-password:
+    file: ./restic-password.txt # openssl rand -base64 32 > restic-password.txt
+
+volumes:
+  uploads:
+  backup-state:
+
+networks:
+  docker-socket:
+    internal: true

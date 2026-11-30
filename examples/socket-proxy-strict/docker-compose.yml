@@ -1,0 +1,55 @@
+# A stricter socket proxy: exec is only allowed in the container that has hooks, and there is no stop and start, because
+# nothing uses backup.stop and restoring happens into a directory. The container name is <project>-<service>-1.
+name: strict
+
+services:
+  app:
+    image: my-web-app:latest
+    volumes:
+      - uploads:/var/www/uploads
+    labels:
+      backup.enable: 'true'
+      backup.pre: my-app maintenance on
+      backup.post: my-app maintenance off
+
+  backup:
+    image: ghcr.io/mauricenino/backup:latest
+    environment:
+      DOCKER_HOST: tcp://socket-proxy:2375
+    volumes:
+      - ./backup.yml:/config/backup.yml:ro
+      - uploads:/sources/uploads:ro
+      - ./backups:/repos/local
+      - backup-state:/state
+    secrets:
+      - restic-password
+    networks:
+      - default
+      - docker-socket
+
+  socket-proxy:
+    image: wollomatic/socket-proxy:1
+    group_add:
+      - '999' # stat -c %g /var/run/docker.sock
+    command:
+      - '-allowfrom=backup'
+      - '-listenip=0.0.0.0'
+      - '-allowGET=^(/v[0-9.]+)?/(version|containers/json|containers/[a-zA-Z0-9_.-]+/json|events|exec/[a-f0-9]+/json)$$'
+      # exec only in the containers that have hooks, the exec id is then started wherever it was created
+      - '-allowPOST=^(/v[0-9.]+)?/(containers/(strict-app-1)/exec|exec/[a-f0-9]+/start)$$'
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - docker-socket
+
+secrets:
+  restic-password:
+    file: ./restic-password.txt # openssl rand -base64 32 > restic-password.txt
+
+volumes:
+  uploads:
+  backup-state:
+
+networks:
+  docker-socket:
+    internal: true

@@ -1,0 +1,107 @@
+# A Velocity proxy, two Paper servers and MariaDB. The database is dumped every hour and uploaded every night, the
+# servers go every night, the lobby stays on the local disk, and survival keeps more on S3.
+name: network
+
+services:
+  mariadb:
+    image: mariadb:11
+    environment:
+      MARIADB_ROOT_PASSWORD: change-me
+    volumes:
+      - mariadb:/var/lib/mysql
+    labels:
+      backup.enable: 'true'
+      backup.dump: mariadb
+      backup.schedule: '@hourly'
+      backup.schedule.s3: '0 3 * * *'
+      backup.retention.local: hourly=24,daily=7
+      backup.retention.s3: daily=14,weekly=8
+
+  proxy:
+    image: ghcr.io/mauricenino/minecraft-server:latest
+    environment:
+      TYPE: VELOCITY
+    volumes:
+      - ./data/proxy:/data/runtime
+    labels:
+      backup.enable: 'true'
+      backup.paths: /data/runtime
+      backup.exclude: '*.jar,!plugins/*.jar,cache,libraries,logs'
+
+  lobby:
+    image: ghcr.io/mauricenino/minecraft-server:latest
+    environment:
+      TYPE: PAPER
+      ACCEPT_EULA: 'true'
+    volumes:
+      - ./data/lobby:/data/runtime
+    labels:
+      backup.enable: 'true'
+      backup.locations: local
+      backup.paths: /data/runtime
+      backup.exclude: '*.jar,!plugins/*.jar,cache,libraries,versions,logs'
+      backup.pre: |
+        mc-rcon save-off
+        mc-rcon "save-all flush"
+      backup.post: |
+        mc-rcon save-on
+
+  survival:
+    image: ghcr.io/mauricenino/minecraft-server:latest
+    environment:
+      TYPE: PAPER
+      ACCEPT_EULA: 'true'
+    volumes:
+      - ./data/survival:/data/runtime
+    labels:
+      backup.enable: 'true'
+      backup.paths: /data/runtime
+      backup.exclude: '*.jar,!plugins/*.jar,cache,libraries,versions,logs'
+      backup.retention.s3: daily=14,weekly=8,monthly=12
+      backup.pre: |
+        mc-rcon save-off
+        mc-rcon "save-all flush"
+      backup.post: |
+        mc-rcon save-on
+
+  backup:
+    image: ghcr.io/mauricenino/backup:latest
+    environment:
+      DOCKER_HOST: tcp://socket-proxy:2375
+    volumes:
+      - ./backup.yml:/config/backup.yml:ro
+      # The three server folders are found below this one
+      - ./data:/sources/data:ro
+      - ./backups:/repos/local
+      - backup-state:/state
+    secrets:
+      - restic-password
+    networks:
+      - default
+      - docker-socket
+
+  socket-proxy:
+    image: wollomatic/socket-proxy:1
+    group_add:
+      - '999' # stat -c %g /var/run/docker.sock
+    command:
+      - '-allowfrom=backup'
+      - '-listenip=0.0.0.0'
+      - '-allowGET=^(/v[0-9.]+)?/(version|containers/json|containers/[a-zA-Z0-9_.-]+/json|events|exec/[a-f0-9]+/json)$$'
+      - '-allowPOST=^(/v[0-9.]+)?/(containers/[a-zA-Z0-9_.-]+/(exec|stop|start)|exec/[a-f0-9]+/start)$$'
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - docker-socket
+
+secrets:
+  restic-password:
+    file: ./restic-password.txt # openssl rand -base64 32 > restic-password.txt
+
+volumes:
+  mariadb:
+  backup-state:
+
+networks:
+  docker-socket:
+    internal: true

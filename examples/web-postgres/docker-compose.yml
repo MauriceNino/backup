@@ -1,0 +1,73 @@
+# A web app and its Postgres database, backed up to a local disk and to S3.
+# The database is dumped every hour and uploaded to S3 once a night, the uploads go every night.
+name: shop
+
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: shop
+      POSTGRES_PASSWORD: change-me
+    volumes:
+      - db:/var/lib/postgresql/data
+    labels:
+      backup.enable: 'true'
+      backup.dump: postgres
+      backup.schedule: '@hourly'
+      backup.schedule.s3: '0 3 * * *'
+      backup.retention.local: hourly=24,daily=7
+      backup.retention.s3: daily=14,weekly=8
+
+  app:
+    image: my-web-app:latest
+    volumes:
+      - uploads:/var/www/uploads
+    labels:
+      backup.enable: 'true'
+      backup.schedule: '0 2 * * *'
+
+  backup:
+    image: ghcr.io/mauricenino/backup:latest
+    environment:
+      DOCKER_HOST: tcp://socket-proxy:2375
+    volumes:
+      - ./backup.yml:/config/backup.yml:ro
+      # The data of the app, read-only. The database needs no mount, it is dumped.
+      - uploads:/sources/uploads:ro
+      - ./backups:/repos/local
+      - backup-state:/state
+      - backup-cache:/cache
+    secrets:
+      - restic-password
+    networks:
+      - default
+      - docker-socket
+
+  # Gives the backup container only the Docker API calls it needs, see "Docker socket proxy" in the docs
+  socket-proxy:
+    image: wollomatic/socket-proxy:1
+    group_add:
+      - '999' # stat -c %g /var/run/docker.sock
+    command:
+      - '-allowfrom=backup'
+      - '-listenip=0.0.0.0'
+      - '-allowGET=^(/v[0-9.]+)?/(version|containers/json|containers/[a-zA-Z0-9_.-]+/json|events|exec/[a-f0-9]+/json)$$'
+      - '-allowPOST=^(/v[0-9.]+)?/(containers/[a-zA-Z0-9_.-]+/(exec|stop|start)|exec/[a-f0-9]+/start)$$'
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - docker-socket
+
+secrets:
+  restic-password:
+    file: ./restic-password.txt # openssl rand -base64 32 > restic-password.txt
+
+volumes:
+  db:
+  uploads:
+  backup-state:
+  backup-cache:
+
+networks:
+  docker-socket:
+    internal: true

@@ -64,8 +64,8 @@ ENV PYTHONUNBUFFERED=1 \
     PATH="/opt/venv/bin:$PATH" \
     RESTIC_CACHE_DIR=/cache
 
-# ca-certificates for HTTPS remotes, openssh-client for SFTP repositories
-RUN apk add --no-cache ca-certificates openssh-client tzdata
+# ca-certificates for HTTPS remotes, openssh-client for SFTP repositories, curl for hooks that run in this container
+RUN apk add --no-cache ca-certificates curl openssh-client tzdata
 
 COPY --from=tools /usr/local/bin/restic /usr/local/bin/rclone /usr/local/bin/
 COPY --from=builder /opt/venv /opt/venv

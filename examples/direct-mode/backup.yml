@@ -1,0 +1,16 @@
+defaults:
+  schedule: '0 4 * * *'
+  locations: [local, offsite]
+  retention:
+    daily: 7
+    weekly: 4
+
+locations:
+  local:
+    repository: /repos/local
+    password_file: /run/secrets/restic-password
+  offsite:
+    repository: sftp:backup@backup.example.com:/srv/restic
+    password_file: /run/secrets/restic-password
+    mode: direct
+    on_error: warn

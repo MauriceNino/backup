@@ -1,0 +1,87 @@
+# A Nextcloud-like stack: the app's files are backed up while the app is stopped, MariaDB is dumped, Redis is skipped.
+# Both jobs run at 03:00 (one after the other), so the files and the database are only seconds apart.
+name: cloud
+
+services:
+  app:
+    image: nextcloud:apache
+    depends_on:
+      - db
+      - redis
+    volumes:
+      - nextcloud:/var/www/html
+    labels:
+      backup.enable: 'true'
+      backup.schedule: '0 3 * * *'
+      backup.stop: 'true'
+      backup.stop.with: cron # the cron container writes to the same data
+
+  cron:
+    image: nextcloud:apache
+    entrypoint: /cron.sh
+    depends_on:
+      - db
+      - redis
+    volumes:
+      - nextcloud:/var/www/html
+
+  db:
+    image: mariadb:11
+    environment:
+      MARIADB_ROOT_PASSWORD: change-me
+      MARIADB_DATABASE: nextcloud
+    volumes:
+      - db:/var/lib/mysql
+    labels:
+      backup.enable: 'true'
+      backup.dump: mariadb
+      backup.schedule: '0 3 * * *'
+
+  # No labels: a cache doesn't need a backup
+  redis:
+    image: redis:7-alpine
+
+  backup:
+    image: ghcr.io/mauricenino/backup:latest
+    environment:
+      DOCKER_HOST: tcp://socket-proxy:2375
+    volumes:
+      - ./backup.yml:/config/backup.yml:ro
+      - nextcloud:/sources/nextcloud:ro
+      - ./backups:/repos/local
+      - backup-state:/state
+      - backup-cache:/cache
+    secrets:
+      - restic-password
+    networks:
+      - default
+      - docker-socket
+
+  # Gives the backup container only the Docker API calls it needs, see "Docker socket proxy" in the docs
+  socket-proxy:
+    image: wollomatic/socket-proxy:1
+    group_add:
+      - '999' # stat -c %g /var/run/docker.sock
+    command:
+      - '-allowfrom=backup'
+      - '-listenip=0.0.0.0'
+      - '-allowGET=^(/v[0-9.]+)?/(version|containers/json|containers/[a-zA-Z0-9_.-]+/json|events|exec/[a-f0-9]+/json)$$'
+      - '-allowPOST=^(/v[0-9.]+)?/(containers/[a-zA-Z0-9_.-]+/(exec|stop|start)|exec/[a-f0-9]+/start)$$'
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - docker-socket
+
+secrets:
+  restic-password:
+    file: ./restic-password.txt # openssl rand -base64 32 > restic-password.txt
+
+volumes:
+  nextcloud:
+  db:
+  backup-state:
+  backup-cache:
+
+networks:
+  docker-socket:
+    internal: true
