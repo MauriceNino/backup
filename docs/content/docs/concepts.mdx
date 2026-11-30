@@ -13,18 +13,18 @@ name. Job names are used in the CLI, in snapshot tags and in notifications, and 
 `_` and `-`.
 
 Containers opt in. There is no "back up everything" mode, and containers without `backup.enable` are never touched.
-Containers that can't carry labels get an entry under [`jobs:`](configuration#jobs-for-containers-without-labels) in the
-YAML file instead.
+Containers that can't carry labels get an entry in [`BACKUP_JOBS`](configuration#jobs-for-containers-without-labels)
+instead.
 
 <Callout>
   A container that isn't running is skipped by default, because stopped containers are usually stopped on purpose. Set
-  `BACKUP_INCLUDE_STOPPED=true` (or `include_stopped: true` in the YAML file) to include them. Their files can be backed
-  up, but there is nothing to run dumps or hooks in. Jobs from the YAML file are always included.
+  `BACKUP_INCLUDE_STOPPED=true` to include them. Their files can be backed up, but there is nothing to run dumps or
+  hooks in. Jobs from `BACKUP_JOBS` are always included.
 </Callout>
 
 ## Locations
 
-A **location** is a restic repository with its credentials and the defaults for everything that is backed up to it:
+A **location** is a restic repository with its credentials and the settings for everything that is backed up to it:
 retention, schedule and mode. Locations are defined only on the backup container, never on the containers that are
 backed up. A container can only choose among them by name, so it can't redirect backups or read credentials.
 

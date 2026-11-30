@@ -73,8 +73,8 @@ A line only has options when it starts with `[` directly followed by an option n
 `backup jobs` and the job doesn't run.
 
 Setting a phase on a container replaces the default for that phase as a whole, lines are not merged. Defaults for all
-containers are set with `pre`, `post` and `final` in `defaults:` or the `BACKUP_PRE`, `BACKUP_POST` and `BACKUP_FINAL`
-variables, for example a global failure webhook as a `final` hook with `in=backup`.
+containers are set with `pre`, `post` and `final` in the [job defaults](configuration#job-defaults), for example a
+global failure webhook as a `final` hook with `in=backup`.
 
 <Callout type="warn">
   The Docker API can't kill a command in a container. When a command in a container hits its `timeout`, the run stops

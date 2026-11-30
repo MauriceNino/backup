@@ -1,9 +1,11 @@
 from datetime import datetime
+from pathlib import Path
 
 import pytest
 
+from backup.config.loader import load_global_config
 from backup.jobs import build_jobs
-from backup.render import mask_repository, mask_url, render_config, render_jobs
+from backup.render import mask_repository, mask_url, render_config, render_global, render_jobs
 from backup.targets import Mount, Target
 from tests.conftest import ConfigFactory
 
@@ -30,9 +32,9 @@ def test_mask_url() -> None:
 def _jobs(config_factory: ConfigFactory) -> tuple[str, str]:
     config = config_factory(
         env={
-            "BACKUP_LOCATION_S3_ENV_AWS_SECRET_ACCESS_KEY": "topsecret",
-            "BACKUP_NOTIFICATIONS_URLS": "discord://tok3n@chan",
-            "BACKUP_PING": "https://hc-ping.com/uuid-123",
+            "BACKUP_LOCATIONS": "s3:\n  env:\n    AWS_SECRET_ACCESS_KEY: topsecret\n",
+            "BACKUP_NOTIFICATIONS": "urls: discord://tok3n@chan\n",
+            "BACKUP_JOBS": "defaults:\n  ping: https://hc-ping.com/uuid-123\n",
         }
     )
     uploads = Mount("volume", "/var/www/uploads", "", "uploads", False)
@@ -58,7 +60,7 @@ def test_config_shows_values_with_their_source(make_config: ConfigFactory) -> No
     assert "retention[local]" in text
     assert "hourly=24" in text
     assert "(label backup.retention.local)" in text
-    assert "(env BACKUP_PING)" in text
+    assert "(env BACKUP_JOBS defaults.ping)" in text
     assert "/var/www/uploads  -> /sources/uploads  (read-only)" in text
     assert "mc-rcon save-off  (+1 more lines)" in text
     assert "PROBLEM label backup.nope: unknown key 'nope'" in text
@@ -90,3 +92,30 @@ def test_no_jobs(make_config: ConfigFactory) -> None:
     assert "No jobs" in render_jobs(build_jobs(config, [], None, "x", lambda _: None), datetime(2026, 1, 1))
     assert "none: no container" in render_config(config, [], None)
     assert "can't reach Docker: nope" in render_config(config, None, "nope")
+
+
+def test_config_with_blocks_shows_sources_and_masks_secrets(tmp_path: Path) -> None:
+    aws = tmp_path / "aws"
+    aws.write_text("file-secret\n", encoding="utf-8")
+    urls = tmp_path / "urls"
+    urls.write_text("# channels\ndiscord://file-token@chan\n", encoding="utf-8")
+    config = load_global_config(
+        {
+            "BACKUP_LOCATIONS": (
+                "s3:\n  repository: s3:https://x/b\n  password: hunter2\n  env: {AWS_ACCESS_KEY_ID: AKIA123}\n"
+                f"  env_files: {{AWS_SECRET_ACCESS_KEY: {aws}}}\n"
+            ),
+            "BACKUP_JOBS": "defaults:\n  schedule: '@daily'\n  ping: https://hc-ping.com/uuid-123\n",
+            "BACKUP_NOTIFICATIONS": f"urls: discord://tok3n@chan\nurls_file: {urls}\n",
+        }
+    )
+
+    text = render_global(config)
+
+    assert "env BACKUP_LOCATIONS s3.repository" in text
+    assert "(env BACKUP_JOBS defaults.schedule)" in text
+    assert "(env BACKUP_LOCATIONS s3.env_files.AWS_SECRET_ACCESS_KEY)" in text
+    assert str(aws) in text  # the path of a file isn't secret
+    assert "env BACKUP_NOTIFICATIONS urls_file" in text
+    for secret in ("hunter2", "AKIA123", "file-secret", "tok3n", "file-token", "uuid-123"):
+        assert secret not in text

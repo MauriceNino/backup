@@ -15,9 +15,8 @@ from backup.state import JobState, StateStore
 from backup.targets import Target
 
 ENV = {
-    "BACKUP_LOCATION_LOCAL_REPOSITORY": "/repos/local",
-    "BACKUP_LOCATION_LOCAL_PASSWORD": "pw",
-    "BACKUP_SCHEDULE": "@daily",
+    "BACKUP_LOCATIONS": "local:\n  repository: /repos/local\n  password: pw\n",
+    "BACKUP_JOBS": "defaults:\n  schedule: '@daily'\n",
 }
 DUMP_LABELS = {"backup.enable": "true", "backup.dump": "postgres"}
 
@@ -65,14 +64,14 @@ def test_jobs_with_a_problem_exits_1(monkeypatch: pytest.MonkeyPatch, capsys: py
 
 
 def test_invalid_configuration_lists_everything(capsys: pytest.CaptureFixture[str]) -> None:
-    env = {**ENV, "BACKUP_SCHEDULE": "oops", "BACKUP_RETENTION": "daily=x"}
+    env = {**ENV, "BACKUP_JOBS": "defaults:\n  schedule: oops\n  retention: daily=x\n"}
 
     assert main(["jobs"], env) == 1
 
     err = capsys.readouterr().err
     assert "The configuration is invalid" in err
-    assert "BACKUP_SCHEDULE: invalid schedule" in err
-    assert "BACKUP_RETENTION: daily has to be a whole number" in err
+    assert "env BACKUP_JOBS defaults.schedule: invalid schedule" in err
+    assert "env BACKUP_JOBS defaults.retention: daily has to be a whole number" in err
 
 
 def test_docker_unreachable(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
@@ -93,7 +92,7 @@ def test_config_masks_the_password(monkeypatch: pytest.MonkeyPatch, capsys: pyte
     assert main(["config"], ENV) == 0
 
     out = capsys.readouterr().out
-    assert "(env BACKUP_LOCATION_LOCAL_PASSWORD)" in out
+    assert "(env BACKUP_LOCATIONS local.password)" in out
     assert "pw " not in out
     assert "****" in out
 
@@ -102,7 +101,7 @@ def test_config_file_from_the_environment(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
     path = tmp_path / "b.yml"
-    path.write_text("defaults:\n  schedule: '@hourly'\n", encoding="utf-8")
+    path.write_text("jobs:\n  defaults:\n    schedule: '@hourly'\n", encoding="utf-8")
     fake_docker(monkeypatch, [])
 
     assert main(["config"], {**ENV, "BACKUP_CONFIG": str(path)}) == 0
@@ -153,11 +152,8 @@ class TestSelectRuns:
     def jobs(self) -> list[Job]:
         config = load_global_config(
             {
-                "BACKUP_SCHEDULE": "@daily",
-                "BACKUP_LOCATION_A_REPOSITORY": "/a",
-                "BACKUP_LOCATION_A_PASSWORD": "x",
-                "BACKUP_LOCATION_B_REPOSITORY": "/b",
-                "BACKUP_LOCATION_B_PASSWORD": "x",
+                "BACKUP_JOBS": "defaults:\n  schedule: '@daily'\n",
+                "BACKUP_LOCATIONS": "a:\n  repository: /a\n  password: x\nb:\n  repository: /b\n  password: x\n",
             }
         )
         targets = [

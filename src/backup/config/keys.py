@@ -1,4 +1,4 @@
-"""The keys of a job, shared by labels, the YAML file and environment variables, and the layers they come from."""
+"""The keys of a job, shared by labels, `BACKUP_JOBS` and the YAML file, and the layers they come from."""
 
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -25,7 +25,7 @@ from backup.errors import ConfigError
 class KeySpec:
     name: str
     adapter: TypeAdapter[Any]
-    # May be set in `defaults:` and through BACKUP_<KEY> environment variables
+    # May be set in the job defaults (`jobs.defaults`)
     inheritable: bool = False
     # Also exists per location: `<key>.<location>`
     per_location: bool = False
@@ -93,7 +93,7 @@ def parse_key(raw: str) -> KeyRef:
 
 @dataclass(frozen=True)
 class Value[T]:
-    """A setting with the place it came from, like `label backup.schedule` or `yaml defaults.retention`."""
+    """A setting with the place it came from, like `label backup.schedule` or `yaml jobs.defaults.retention`."""
 
     value: T
     source: str
@@ -110,7 +110,7 @@ def parse_value(ref: KeyRef, raw: object) -> object:
 
 @dataclass
 class Layer:
-    """The settings of one source (the labels of a container, `defaults:` in the YAML file, ...), parsed."""
+    """The settings of one source (the labels of a container, the job defaults in `BACKUP_JOBS`, ...), parsed."""
 
     values: dict[KeyRef, Value[Any]] = field(default_factory=lambda: {})
 

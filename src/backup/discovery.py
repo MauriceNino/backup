@@ -1,4 +1,4 @@
-"""Finding the jobs of this host: the Docker containers with labels, and the jobs of the YAML file."""
+"""Finding the jobs of this host: the Docker containers with labels, and the jobs of `BACKUP_JOBS` and the YAML file."""
 
 from collections.abc import Mapping
 from dataclasses import dataclass

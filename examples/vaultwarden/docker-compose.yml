@@ -20,10 +20,19 @@ services:
     build: ../..
     environment:
       DOCKER_HOST: tcp://socket-proxy:2375
-      # Example only: production deployments must replace 1234 with a strong secret (openssl rand -base64 32).
-      BACKUP_LOCATION_LOCAL_PASSWORD: '1234'
+      # Example only: production deployments must replace change-me with a strong secret (openssl rand -base64 32).
+      BACKUP_LOCATIONS: |
+        local:
+          repository: /repos/local
+          password: change-me
+      BACKUP_JOBS: |
+        defaults:
+          locations: [local]
+          retention:
+            last: 4
+            daily: 14
+            weekly: 8
     volumes:
-      - ./backup.yml:/config/backup.yml:ro
       # The SQLite file is read through this mount
       - ./data:/sources/vaultwarden:ro
       - ./backups:/repos/local

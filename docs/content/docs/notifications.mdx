@@ -12,18 +12,21 @@ Notifications are sent with [Apprise](https://github.com/caronc/apprise), which 
 (Discord, Telegram, Slack, email, ntfy, Gotify, Matrix, Pushover and many more) with URLs of the same style,
 `service://...`. Each service's URL format is described in the Apprise documentation.
 
-```yaml title="backup.yml"
-notifications:
-  urls:
-    - discord://webhook-id/webhook-token
-    - ntfy://ntfy.sh/my-backups
-  on: [failure, warning]
+```yaml title="docker-compose.yml"
+backup:
+  environment:
+    BACKUP_NOTIFICATIONS: |
+      urls:
+        - discord://webhook-id/webhook-token
+        - ntfy://ntfy.sh/my-backups
+      on: [failure, warning]
 ```
 
-| Key    | Meaning                                                                                               |
-| ------ | ----------------------------------------------------------------------------------------------------- |
-| `urls` | Where to send. The environment variable is `BACKUP_NOTIFICATIONS_URLS`, a comma-separated list.       |
-| `on`   | `failure`, `warning` and `success`, in any combination. Default `failure`. `BACKUP_NOTIFICATIONS_ON`. |
+| Key         | Meaning                                                                                               |
+| ----------- | ----------------------------------------------------------------------------------------------------- |
+| `urls`      | Where to send, a list of URLs.                                                                        |
+| `urls_file` | A file with one URL per line, blank lines and lines that start with `#` are skipped. Added to `urls`. |
+| `on`        | `failure`, `warning` and `success`, in any combination. Default `failure`.                            |
 
 A notification is sent for every run that ends with one of the results in `on`, and for a prune or check of a location
 that fails. It looks like this:
@@ -44,8 +47,8 @@ failed, when a stopped container didn't become healthy, or when a `final` hook f
 `backup run` send notifications too, `backup check` doesn't.
 
 <Callout type="warn">
-  The URLs contain tokens. Don't put them in a Compose file that you share: use the `_FILE` form of the variable with a
-  Docker secret (`BACKUP_NOTIFICATIONS_URLS_FILE`). `backup config` and the log never show them, not even when Apprise
+  The URLs contain tokens. Don't put them in a Compose file that you share: use `urls_file` with a Docker secret
+  (`urls_file: /run/secrets/notification-urls`). `backup config` and the log never show them, not even when Apprise
   can't make sense of one. The log says which one (by its position) isn't valid, and a service that can't be reached is
   a warning in the log. A notification that fails never fails the backup.
 </Callout>
@@ -70,10 +73,10 @@ labels:
   backup.ping: https://hc-ping.com/your-uuid
 ```
 
-Like the other settings it can be set for all containers with `ping` in `defaults:` or `BACKUP_PING`, but then every job
-pings the same check, so a check per job is usually what you want. The monitoring service tells you when a ping
-**doesn't come**, which notifications can't: a host that is down, a container that was removed, or a scheduler that
-stopped.
+Like the other settings it can be set for all containers with `ping` in the [job defaults](configuration#job-defaults),
+but then every job pings the same check, so a check per job is usually what you want. The monitoring service tells you
+when a ping **doesn't come**, which notifications can't: a host that is down, a container that was removed, or a
+scheduler that stopped.
 
 A run of only one location of a job (a [location's own schedule](schedules#per-location-schedules), or
 `backup run --location`) doesn't ping.

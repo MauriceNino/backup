@@ -20,8 +20,9 @@ UPLOADS = Mount("volume", "/up", "", "uploads", False)
 OWN = Target("own", "backup", {}, True, (Mount("volume", "/sources/up", "", "uploads", True),))
 
 YAML = """
-defaults:
-  locations: [local]
+jobs:
+  defaults:
+    locations: [local]
 locations:
   local: {repository: /r/local, password: x}
   s3: {repository: /r/s3, password: x, schedule: '0 3 * * *'}

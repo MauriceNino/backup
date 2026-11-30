@@ -35,10 +35,14 @@ const composeSnippet = `services:
   backup:
     image: ghcr.io/mauricenino/backup:latest
     environment:
-      BACKUP_SCHEDULE: '0 4 * * *'
-      BACKUP_RETENTION: daily=7,weekly=4
-      BACKUP_LOCATION_LOCAL_REPOSITORY: /repos/local
-      BACKUP_LOCATION_LOCAL_PASSWORD_FILE: /run/secrets/restic-password
+      BACKUP_LOCATIONS: |
+        local:
+          repository: /repos/local
+          password_file: /run/secrets/restic-password
+      BACKUP_JOBS: |
+        defaults:
+          schedule: '0 4 * * *'
+          retention: { daily: 7, weekly: 4 }
     secrets:
       - restic-password
     volumes:
@@ -63,7 +67,7 @@ $ docker compose exec backup backup restore shop-app "yesterday 04:00" --in-plac
 const features: { icon: ReactNode; title: string; text: string; href: string }[] = [
   {
     icon: <Tags className="h-5 w-5" />,
-    title: 'Labels, not config files',
+    title: 'Labels and environment, no config files',
     text: 'Each container says what to back up and when, right next to the service itself. One backup container serves the whole host.',
     href: '/docs/labels',
   },
@@ -118,7 +122,7 @@ const steps = [
   },
   {
     title: 'Label what to back up',
-    text: 'Set backup.enable on a container, and backup.dump for databases. Everything else comes from the defaults.',
+    text: 'Set backup.enable on a container, and backup.dump for databases. Everything else comes from the job defaults.',
   },
   {
     title: 'Sleep well',

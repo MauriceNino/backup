@@ -27,13 +27,10 @@ from backup.snapshots import SnapshotInfo, source_tag
 from backup.targets import Mount
 from tests.conftest import ConfigFactory
 
-ENV = {
-    "BACKUP_SCHEDULE": "@daily",
-    "BACKUP_LOCATION_A_REPOSITORY": "/a",
-    "BACKUP_LOCATION_A_PASSWORD": "x",
-    "BACKUP_LOCATION_B_REPOSITORY": "/b",
-    "BACKUP_LOCATION_B_PASSWORD": "x",
-}
+LOCATION_A = "a:\n  repository: /a\n  password: x\n"
+LOCATION_B = "b:\n  repository: /b\n  password: x\n"
+JOB_DEFAULTS = "defaults:\n  schedule: '@daily'\n"
+ENV = {"BACKUP_LOCATIONS": LOCATION_A + LOCATION_B, "BACKUP_JOBS": JOB_DEFAULTS}
 
 
 def test_human_size() -> None:
@@ -63,8 +60,8 @@ class TestLocations:
         assert default_locations(config) == []
 
     def test_defaults_and_a_single_location(self) -> None:
-        single = load_global_config({k: v for k, v in ENV.items() if "_B_" not in k})
-        listed = load_global_config({**ENV, "BACKUP_LOCATIONS": "b,a"})
+        single = load_global_config({**ENV, "BACKUP_LOCATIONS": LOCATION_A})
+        listed = load_global_config({**ENV, "BACKUP_JOBS": JOB_DEFAULTS + "  locations: [b, a]\n"})
 
         assert pick_location(single, None, None) == "a"
         assert pick_location(listed, None, None) == "b"

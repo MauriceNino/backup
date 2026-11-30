@@ -26,18 +26,18 @@ def loc(settings: JobSettings, name: str) -> JobLocation:
 
 
 class TestPrecedence:
-    """built-in < defaults < job < location block < job per-location keys"""
+    """built-in < job defaults < job < location block < job per-location keys"""
 
     def test_defaults_and_location_block(self, make_config: ConfigFactory) -> None:
         settings = ok(make_config(), {})
 
         assert settings.schedule.value == Schedule.parse("0 4 * * *")
-        assert settings.schedule.source == "yaml defaults.schedule"
+        assert settings.schedule.source == "yaml jobs.defaults.schedule"
         assert [item.name for item in settings.locations] == ["local", "s3"]
         # `local` has no retention of its own, so the default applies
         assert loc(settings, "local").retention is not None
         assert loc(settings, "local").retention.value == Retention(daily=3, weekly=2)  # pyright: ignore[reportOptionalMemberAccess]
-        assert loc(settings, "local").retention.source == "yaml defaults.retention"  # pyright: ignore[reportOptionalMemberAccess]
+        assert loc(settings, "local").retention.source == "yaml jobs.defaults.retention"  # pyright: ignore[reportOptionalMemberAccess]
         # the location's own retention beats the default
         s3 = loc(settings, "s3")
         assert s3.retention is not None
@@ -65,14 +65,17 @@ class TestPrecedence:
         assert local.retention is not None
         assert local.retention.value == Retention(last=2)
 
-    def test_env_beats_yaml_defaults_and_job_beats_env(self, make_config: ConfigFactory) -> None:
-        config = make_config(env={"BACKUP_RETENTION": "daily=9", "BACKUP_SCHEDULE": "@hourly"})
+    def test_variable_beats_yaml_defaults_and_job_beats_variable(self, make_config: ConfigFactory) -> None:
+        config = make_config(env={"BACKUP_JOBS": "defaults:\n  retention: daily=9\n  schedule: '@hourly'\n"})
 
         settings = ok(config, {})
         local = loc(settings, "local")
         assert local.retention is not None
-        assert (local.retention.value, local.retention.source) == (Retention(daily=9), "env BACKUP_RETENTION")
-        assert settings.schedule.source == "env BACKUP_SCHEDULE"
+        assert (local.retention.value, local.retention.source) == (
+            Retention(daily=9),
+            "env BACKUP_JOBS defaults.retention",
+        )
+        assert settings.schedule.source == "env BACKUP_JOBS defaults.schedule"
 
         settings = ok(config, {"backup.schedule": "@daily"})
         assert settings.schedule.source == "label backup.schedule"
@@ -131,7 +134,7 @@ class TestSettings:
         assert ok(make_config(), {"backup.name": "database"}).name.value == "database"
 
     def test_hooks_replace_the_default_as_a_whole(self, make_config: ConfigFactory) -> None:
-        config = make_config(env={"BACKUP_PRE": "a\nb", "BACKUP_FINAL": "notify"})
+        config = make_config(env={"BACKUP_JOBS": "defaults:\n  pre: |\n    a\n    b\n  final: notify\n"})
 
         settings = ok(config, {"backup.pre": "c"})
 
@@ -142,7 +145,7 @@ class TestSettings:
         assert settings.post is None
 
     def test_exclude_inherits_and_overrides(self, make_config: ConfigFactory) -> None:
-        config = make_config(env={"BACKUP_EXCLUDE": "*.tmp"})
+        config = make_config(env={"BACKUP_JOBS": "defaults:\n  exclude: '*.tmp'\n"})
 
         assert ok(config, {}).exclude.value == ("*.tmp",)  # pyright: ignore[reportOptionalMemberAccess]
         assert ok(config, {"backup.exclude": "*.jar,!plugins/*.jar"}).exclude.value == (  # pyright: ignore[reportOptionalMemberAccess]
@@ -161,7 +164,7 @@ class TestSettings:
 
     def test_single_location_is_implied(self, make_config: ConfigFactory) -> None:
         config = make_config(
-            "defaults:\n  schedule: '@daily'\nlocations:\n  only:\n    repository: /r\n    password: x\n"
+            "jobs:\n  defaults:\n    schedule: '@daily'\nlocations:\n  only:\n    repository: /r\n    password: x\n"
         )
 
         settings = ok(config, {})
@@ -181,7 +184,7 @@ class TestProblems:
 
     def test_no_locations_with_several_defined(self, make_config: ConfigFactory) -> None:
         config = make_config(
-            "defaults:\n  schedule: '@daily'\nlocations:\n  a:\n    repository: /r\n    password: x\n"
+            "jobs:\n  defaults:\n    schedule: '@daily'\nlocations:\n  a:\n    repository: /r\n    password: x\n"
             "  b:\n    repository: /s\n    password: x\n"
         )
 
@@ -220,7 +223,9 @@ class TestProblems:
         assert "only makes sense together with backup.dump" in problems
 
     def test_dump_ignores_a_default_exclude(self, make_config: ConfigFactory) -> None:
-        settings, problems = resolve(make_config(env={"BACKUP_EXCLUDE": "*.tmp"}), {"backup.dump": "postgres"})
+        settings, problems = resolve(
+            make_config(env={"BACKUP_JOBS": "defaults:\n  exclude: '*.tmp'\n"}), {"backup.dump": "postgres"}
+        )
 
         assert settings is not None, problems
 
@@ -239,9 +244,10 @@ class TestProblems:
 
 class TestCopyCredentials:
     YAML = """
-defaults:
-  schedule: '@daily'
-  locations: [a, b]
+jobs:
+  defaults:
+    schedule: '@daily'
+    locations: [a, b]
 locations:
   a: {repository: 's3:https://x/a', password: x, env: {AWS_ACCESS_KEY_ID: one, AWS_SECRET_ACCESS_KEY: s}}
   b: {repository: 's3:https://y/b', password: x, env: {AWS_ACCESS_KEY_ID: two, AWS_SECRET_ACCESS_KEY: s}}

@@ -1,4 +1,4 @@
-"""The configuration of the backup container itself: locations, defaults, notifications."""
+"""The configuration of the backup container itself: locations, job defaults, notifications."""
 
 from dataclasses import dataclass, field
 from typing import Annotated, cast
@@ -26,6 +26,8 @@ class Location(BaseModel):
     password_file: str | None = None
     # Only passed to restic (and rclone) for this location
     env: Annotated[dict[str, str], BeforeValidator(_stringify)] = {}
+    # Variable name to the path of a file with its value. The loader reads the files and merges them into `env`.
+    env_files: Annotated[dict[str, str], BeforeValidator(_stringify)] = {}
     mode: Mode = "copy"
     on_error: OnError = "fail"
     schedule: ScheduleType | None = None

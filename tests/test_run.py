@@ -20,10 +20,11 @@ from backup.targets import Mount, Target
 from tests.conftest import ConfigFactory
 
 YAML = """
-defaults:
-  schedule: '@daily'
-  locations: [local, copy1, direct1]
-  retention: {daily: 3}
+jobs:
+  defaults:
+    schedule: '@daily'
+    locations: [local, copy1, direct1]
+    retention: {daily: 3}
 locations:
   local: {repository: /r/local, password: x}
   copy1: {repository: /r/copy1, password: x, retention: {daily: 7}}
@@ -876,7 +877,10 @@ class TestReporting:
         self, make_config: ConfigFactory, tmp_path: Path, log: Log
     ) -> None:
         recorder = Recorder()
-        config = make_config(YAML, env={"BACKUP_PING": "https://hc.example/default"})
+        config = make_config(
+            YAML,
+            env={"BACKUP_JOBS": "defaults:\n  ping: https://hc.example/default\n"},
+        )
         runner = JobRunner(
             config,
             StateStore(tmp_path / "state"),

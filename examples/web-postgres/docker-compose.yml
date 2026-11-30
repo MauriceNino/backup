@@ -32,11 +32,29 @@ services:
     build: ../..
     environment:
       DOCKER_HOST: tcp://socket-proxy:2375
-      # Example only: production deployments must replace 1234 with a strong secret (openssl rand -base64 32).
-      BACKUP_LOCATION_LOCAL_PASSWORD: '1234'
-      BACKUP_LOCATION_S3_PASSWORD: '1234'
+      # Example only: production deployments must replace change-me with a strong secret (openssl rand -base64 32).
+      BACKUP_LOCATIONS: |
+        local:
+          repository: /repos/local
+          password: change-me
+        s3:
+          repository: s3:https://s3.eu-central-1.amazonaws.com/my-bucket/backups
+          password: change-me
+          env:
+            AWS_ACCESS_KEY_ID: change-me
+            AWS_SECRET_ACCESS_KEY: change-me
+      BACKUP_JOBS: |
+        defaults:
+          schedule: '0 4 * * *'
+          locations: [local, s3]
+          retention:
+            daily: 3
+            weekly: 2
+            monthly: 2
+      BACKUP_NOTIFICATIONS: |
+        urls: [ntfy://ntfy.sh/my-backups]
+        on: [failure]
     volumes:
-      - ./backup.yml:/config/backup.yml:ro
       # The data of the app, read-only. The database needs no mount, it is dumped.
       - uploads:/sources/uploads:ro
       - ./backups:/repos/local

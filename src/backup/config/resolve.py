@@ -1,10 +1,10 @@
-"""Merge the settings of a job with the defaults and its locations.
+"""Merge the settings of a job with the job defaults and its locations.
 
 From lowest to highest priority, per key:
 
 1. The built-in default.
-2. `defaults:` in the YAML file, then `BACKUP_*` environment variables.
-3. The job: labels, or its entry in the YAML file.
+2. `jobs.defaults`: in the YAML file, then in `BACKUP_JOBS`.
+3. The job: labels, or its entry in `jobs` (the YAML file, then `BACKUP_JOBS`).
 4. The location's own settings (`retention`, `schedule`, `mode`, `on_error`), for that location.
 5. The per-location keys of the job (`backup.retention.s3`), for that location.
 
@@ -93,14 +93,14 @@ def resolve_job(config: GlobalConfig, job: Layer, default_name: Value[str], prob
 
     schedule = inherited("schedule")
     if schedule is None:
-        problems.append("no schedule: set backup.schedule on the container or schedule in defaults")
+        problems.append("no schedule: set backup.schedule on the container or schedule in the job defaults")
 
     configured = inherited("locations")
     if configured is None:
         if len(config.locations) == 1:
             configured = Value(tuple(config.locations), "the only location")
         else:
-            problems.append("no locations: set backup.locations on the container or locations in defaults")
+            problems.append("no locations: set backup.locations on the container or locations in the job defaults")
     location_names: tuple[str, ...] = configured.value if configured else ()
     if configured and not location_names:
         problems.append(f"{configured.source}: no locations")

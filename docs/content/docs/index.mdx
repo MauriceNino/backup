@@ -15,8 +15,8 @@ labels: what to back up, when, where to, and what to run before and after. Backu
   is backed up unless it asks for it.
 - **Several [locations](./locations.mdx).** A local directory, S3, B2, SFTP, a REST server or anything rclone supports,
   each with its own retention and schedule.
-- **Settings merge key by key.** A container only sets what differs from the [defaults](./configuration.mdx#defaults):
-  the database hourly, a file share nightly.
+- **Settings merge key by key.** A container only sets what differs from the
+  [job defaults](./configuration.mdx#job-defaults): the database hourly, a file share nightly.
 - **Any Docker Compose setup.** Web apps, databases, home lab services or game servers. Everything a container needs is
   spelled out in its [labels](./labels.mdx), nothing depends on a particular image.
 - **Works behind a [Docker socket proxy](./socket-proxy.mdx)** with a strict allowlist.

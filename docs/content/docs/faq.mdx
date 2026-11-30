@@ -11,10 +11,10 @@ proves that the password works. A location can have its own password, so losing 
 
 ## How do I move to a new host?
 
-Start the backup container on the new host with the same `backup.yml` (or `BACKUP_LOCATION_*` variables) and the same
-passwords, and the repositories are picked up where they are: snapshots, retention and deduplication continue. To get
-the data back, see [a new host](restore#a-new-host-disaster-recovery). The state volume isn't needed, it only holds the
-results of the last runs.
+Start the backup container on the new host with the same `BACKUP_LOCATIONS` and `BACKUP_JOBS` (or the same `backup.yml`)
+and the same passwords, and the repositories are picked up where they are: snapshots, retention and deduplication
+continue. To get the data back, see [a new host](restore#a-new-host-disaster-recovery). The state volume isn't needed,
+it only holds the results of the last runs.
 
 ## Why do I have to mount the data into the backup container?
 

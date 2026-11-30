@@ -22,9 +22,9 @@ skipped with a warning in the log when the next time has come as well. Different
 
 ## Per-location schedules
 
-The schedule of a job (`backup.schedule`, or `schedule` in `defaults:`) runs the job for its primary location and for
-every other location that has no schedule of its own. A location with its own schedule is served on that instead, which
-is how a database can be backed up to the local disk every hour but uploaded once a night:
+The schedule of a job (`backup.schedule`, or `schedule` in the job defaults) runs the job for its primary location and
+for every other location that has no schedule of its own. A location with its own schedule is served on that instead,
+which is how a database can be backed up to the local disk every hour but uploaded once a night:
 
 ```yaml
 labels:
@@ -33,7 +33,7 @@ labels:
   backup.schedule.s3: '0 3 * * *'
 ```
 
-The schedule of a location is set in the `locations:` of the YAML file (`schedule`) for all jobs, or per job with
+The schedule of a location is set in `BACKUP_LOCATIONS` (`schedule`) for all jobs, or per job with
 `backup.schedule.<location>`. What happens at that time depends on the mode of the location:
 
 - **`copy`:** a copy-only run. It copies the snapshots that the primary has and this location lacks, then applies the
@@ -59,7 +59,7 @@ daily=3,weekly=2,monthly=2
 | `hourly`, `daily`, `weekly`, `monthly`, `yearly` | The newest snapshot of each of that many hours, days, weeks, months or years. |
 | `within`                                         | Everything of that age, like `within=30d`.                                    |
 
-The retention of a job in a location is, from lowest to highest priority: `retention` in `defaults:`, the job's
+The retention of a job in a location is, from lowest to highest priority: `retention` in the job defaults, the job's
 `backup.retention`, the `retention` of the location, and the job's `backup.retention.<location>`. See
 [how settings merge](labels#how-settings-merge). A location without any retention keeps everything.
 

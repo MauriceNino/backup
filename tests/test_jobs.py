@@ -106,9 +106,10 @@ def test_duplicate_names(make_config: ConfigFactory) -> None:
 
 def test_yaml_job(make_config: ConfigFactory) -> None:
     config = make_config(
-        "defaults:\n  schedule: '@daily'\n  locations: [a]\nlocations:\n  a:\n    repository: /r\n    password: x\n"
-        "jobs:\n  legacy:\n    container: legacy-1\n    paths: [/var/www/uploads]\n"
+        "jobs:\n  defaults:\n    schedule: '@daily'\n    locations: [a]\n"
+        "  legacy:\n    container: legacy-1\n    paths: [/var/www/uploads]\n"
         "  gone:\n    container: gone-1\n"
+        "locations:\n  a:\n    repository: /r\n    password: x\n"
     )
     legacy = target("legacy-1", {}, (UPLOADS,))
 
@@ -123,8 +124,8 @@ def test_yaml_job(make_config: ConfigFactory) -> None:
 
 def test_yaml_job_for_a_labelled_container(make_config: ConfigFactory) -> None:
     config = make_config(
-        "defaults:\n  schedule: '@daily'\nlocations:\n  a:\n    repository: /r\n    password: x\n"
-        "jobs:\n  dup:\n    container: a\n"
+        "jobs:\n  defaults:\n    schedule: '@daily'\n  dup:\n    container: a\n"
+        "locations:\n  a:\n    repository: /r\n    password: x\n"
     )
     labelled = target("a", {"backup.enable": "true"}, (UPLOADS,))
 
@@ -146,3 +147,43 @@ def test_stop_with_needs_a_compose_project(make_config: ConfigFactory) -> None:
 
     assert "names services of a Compose project, and plain isn't part of one" in alone.problems[0]
     assert composed.ok, composed.problems
+
+
+def test_job_defaults_apply_to_label_jobs_and_entries(make_config: ConfigFactory) -> None:
+    config = make_config(
+        "jobs:\n  defaults:\n    schedule: '@daily'\n    exclude: ['*.tmp']\n  legacy:\n    container: legacy-1\n"
+        "    paths: [/var/www/uploads]\n    exclude: ['*.log']\n"
+        "locations:\n  a:\n    repository: /r\n    password: x\n",
+        env={"BACKUP_JOBS": "defaults:\n  schedule: '@hourly'\n"},
+    )
+    labelled = target("web", {"backup.enable": "true", "backup.paths": "/var/www/uploads"}, (UPLOADS,))
+    legacy = target("legacy-1", {}, (UPLOADS,))
+
+    label_job, entry_job = jobs(config, [labelled], {"legacy-1": legacy})
+
+    for job in (label_job, entry_job):
+        assert job.settings is not None, job.problems
+        # the variable beats the file, per key
+        assert (str(job.settings.schedule.value), job.settings.schedule.source) == (
+            "@hourly",
+            "env BACKUP_JOBS defaults.schedule",
+        )
+    assert label_job.settings is not None
+    assert label_job.settings.exclude is not None
+    assert label_job.settings.exclude.value == ("*.tmp",)
+    assert entry_job.settings is not None
+    assert entry_job.settings.exclude is not None
+    assert entry_job.settings.exclude.value == ("*.log",)
+
+
+def test_yaml_job_in_the_variable_overrides_a_key_of_the_file(make_config: ConfigFactory) -> None:
+    config = make_config(
+        "jobs:\n  defaults:\n    schedule: '@daily'\n  legacy:\n    container: legacy-1\n    paths: [/a]\n"
+        "locations:\n  a:\n    repository: /r\n    password: x\n",
+        env={"BACKUP_JOBS": "legacy:\n  paths: [/var/www/uploads]\n"},
+    )
+
+    assert config.jobs["legacy"].container == "legacy-1"
+    paths = config.jobs["legacy"].layer.get("paths")
+    assert paths is not None
+    assert paths.value == ("/var/www/uploads",)

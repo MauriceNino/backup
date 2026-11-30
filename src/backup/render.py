@@ -67,6 +67,10 @@ def _location_rows(config: LocationConfig) -> list[tuple[str, str, str]]:
         ("check_read_data_subset", loc.check_read_data_subset or "-", source("check_read_data_subset")),
     ]
     rows += [(f"env.{key}", MASK, f"({config.sources.get(f'env.{key}', 'env')})") for key in sorted(loc.env)]
+    rows += [
+        (f"env_files.{key}", path, f"({config.sources.get(f'env_files.{key}', 'env')})")
+        for key, path in sorted(loc.env_files.items())
+    ]
     return rows
 
 
@@ -97,7 +101,7 @@ def render_global(config: GlobalConfig) -> str:
         ],
         indent=2,
     )
-    lines += ["", "Defaults"]
+    lines += ["", "Job defaults"]
     defaults = [_row(str(ref), value, _default_text(ref.base, value)) for ref, value in config.defaults.values.items()]
     lines += table(defaults, indent=2) or ["  none"]
     lines += ["", "Locations"]
@@ -173,7 +177,7 @@ def render_config(config: GlobalConfig, jobs: Sequence[Job] | None, docker_error
     if jobs is None:
         text += f"  not shown, can't reach Docker: {docker_error}\n"
     elif not jobs:
-        text += "  none: no container has backup.enable=true and there is no jobs: entry\n"
+        text += "  none: no container has backup.enable=true and BACKUP_JOBS has no entry\n"
     else:
         text += "\n".join(render_job(job) for job in jobs)
     for warning in config.warnings:
@@ -225,7 +229,7 @@ def last_run_text(state: JobState | None) -> str:
 
 def render_jobs(jobs: Sequence[Job], now: datetime, states: Mapping[str, JobState] | None = None) -> str:
     if not jobs:
-        return "No jobs: no container has backup.enable=true and there is no jobs: entry in the YAML file.\n"
+        return "No jobs: no container has backup.enable=true and BACKUP_JOBS has no entry.\n"
     states = states or {}
     rows: list[tuple[str, ...]] = [("JOB", "CONTAINER", "WHAT", "SCHEDULE", "NEXT RUN", "LAST RUN", "LOCATIONS")]
     for job in sorted(jobs, key=lambda j: j.name):

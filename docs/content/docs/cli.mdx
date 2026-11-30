@@ -11,8 +11,8 @@ docker compose exec backup backup <command>
 
 ## backup jobs
 
-Lists the jobs that were found: the containers with `backup.enable` and the entries under `jobs:` in the YAML file, with
-their schedule, next run and locations. A location with its own schedule shows it in parentheses.
+Lists the jobs that were found: the containers with `backup.enable` and the entries of `BACKUP_JOBS`, with their
+schedule, next run and locations. A location with its own schedule shows it in parentheses.
 
 ```text
 JOB            CONTAINER        WHAT     SCHEDULE   NEXT RUN          LOCATIONS
@@ -30,16 +30,16 @@ up. Jobs with a problem are listed but never run. The exit code is `1` if there 
 ## backup config
 
 Shows the effective configuration: the settings of the backup container, the locations, and every job with the value of
-every key and where it came from (`label backup.retention.s3`, `yaml defaults.schedule`, `env BACKUP_SCHEDULE`,
-`built-in default`). For file jobs it also shows where each mounted path of the container is read in the backup
-container.
+every key and where it came from (`label backup.retention.s3`, `yaml jobs.defaults.schedule`,
+`env BACKUP_JOBS defaults.schedule`, `built-in default`). For file jobs it also shows where each mounted path of the
+container is read in the backup container.
 
 ```text
   bkm1-web  [labels, container bkm1-web-1]
     name              bkm1-web                    (compose project and service)
-    schedule          0 4 * * *                   (yaml defaults.schedule)
+    schedule          0 4 * * *                   (env BACKUP_JOBS defaults.schedule)
     locations         local                       (label backup.locations)
-    retention[local]  daily=3,weekly=2,monthly=2  (yaml defaults.retention)
+    retention[local]  daily=3,weekly=2,monthly=2  (env BACKUP_JOBS defaults.retention)
     data
       /etc/app          -> /sources/data/config  (read-only)
       /var/www/uploads  -> /sources/uploads      (read-only)
@@ -62,8 +62,8 @@ without any arguments.
   comes due again is skipped, with a warning in the log.
 - New, removed and restarted containers are noticed through the Docker event stream, and the full list is read again
   every five minutes. Changes to labels need a restart of the container that has them (Docker doesn't change labels on a
-  running container). Changes to the YAML file or the environment of the backup container need a restart of the backup
-  container.
+  running container). Changes to the environment (or the configuration file) of the backup container need a restart of
+  the backup container.
 - `BACKUP_CONCURRENCY` limits how many jobs run at once. Default `1`.
 - On `SIGTERM` (`docker stop`) running jobs are interrupted and their `post` and `final` hooks run before the container
   exits, see [Hooks](hooks#the-run-lifecycle).
@@ -97,7 +97,7 @@ backup restore JOB [SNAPSHOT] [--location NAME] [--path PATH...] [--to DIR | --i
 ```
 
 They read the primary location of the job, or the one named by `--location`. They work without Docker access, if the
-location is named or the defaults say which one it is.
+location is named or the job defaults say which one it is.
 
 ## backup forget-job
 

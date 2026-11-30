@@ -42,9 +42,13 @@ services:
   backup:
     image: ghcr.io/mauricenino/backup:latest
     environment:
-      BACKUP_SCHEDULE: "0 4 * * *"
-      BACKUP_LOCATION_LOCAL_REPOSITORY: /repos/local
-      BACKUP_LOCATION_LOCAL_PASSWORD_FILE: /run/secrets/restic-password
+      BACKUP_LOCATIONS: |
+        local:
+          repository: /repos/local
+          password_file: /run/secrets/restic-password
+      BACKUP_JOBS: |
+        defaults:
+          schedule: "0 4 * * *"
     secrets:
       - restic-password
     volumes:

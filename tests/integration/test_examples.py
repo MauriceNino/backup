@@ -36,7 +36,6 @@ def prepare(example: Path, target: Path) -> str:
         text,
     )
     (target / "docker-compose.yml").write_text(text)
-    (target / "backup.yml").write_text((example / "backup.yml").read_text())
 
     (target / "data").mkdir()
     for child in ("proxy", "lobby", "survival"):

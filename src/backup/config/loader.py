@@ -1,14 +1,15 @@
-"""Read the configuration of the backup container from the YAML file and `BACKUP_*` environment variables."""
+"""Read the configuration of the backup container from `BACKUP_*` environment variables and the optional YAML file."""
 
 import re
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, cast
 
 import yaml
 from pydantic import BeforeValidator, TypeAdapter, ValidationError
 
-from backup.config.keys import KEYS, KeyRef, Layer, Value, parse_key
+from backup.config.keys import KEYS, Layer, Value, parse_key
 from backup.config.model import LOCATION_FIELDS, GlobalConfig, Location, LocationConfig, YamlJob
 from backup.config.types import ListType, NotifyOn, parse_location_name, split_list
 from backup.errors import ConfigError, ConfigProblems
@@ -17,8 +18,12 @@ DEFAULT_CONFIG_FILE = "/config/backup.yml"
 DEFAULT_STATE_DIR = "/state"
 ENV_PREFIX = "BACKUP_"
 
+LOCATIONS_VARIABLE = ENV_PREFIX + "LOCATIONS"
+JOBS_VARIABLE = ENV_PREFIX + "JOBS"
+NOTIFICATIONS_VARIABLE = ENV_PREFIX + "NOTIFICATIONS"
+_BLOCK_VARIABLES = (LOCATIONS_VARIABLE, JOBS_VARIABLE, NOTIFICATIONS_VARIABLE)
+
 _TOP_LEVEL = (
-    "defaults",
     "locations",
     "notifications",
     "jobs",
@@ -27,16 +32,16 @@ _TOP_LEVEL = (
     "state_dir",
     "overdue_factor",
 )
-_RESERVED_ENV = (
+# The plain settings: one variable each, and top-level keys of the file
+_PLAIN_ENV = (
     "CONFIG",
     "CONCURRENCY",
     "INCLUDE_STOPPED",
     "STATE_DIR",
     "OVERDUE_FACTOR",
-    "NOTIFICATIONS_URLS",
-    "NOTIFICATIONS_ON",
 )
-_LOCATION_ENV = re.compile(r"LOCATION_(?P<name>.+?)_ENV_(?P<var>.+)")
+# The reserved key of `jobs` (in the file and in BACKUP_JOBS) with the defaults of all jobs
+JOB_DEFAULTS = "defaults"
 
 
 class _YamlLoader(yaml.SafeLoader):
@@ -60,20 +65,67 @@ _urls = TypeAdapter(ListType)
 _notify_on = TypeAdapter(Annotated[tuple[NotifyOn, ...], BeforeValidator(split_list)])
 
 
+@dataclass(frozen=True)
+class _Section:
+    """One section of the configuration as one source gave it: the file or a block variable.
+
+    `label` is the text in front of a path in messages and in `backup config`: `yaml jobs` gives `yaml jobs.defaults`,
+    `env BACKUP_JOBS` gives `env BACKUP_JOBS defaults`.
+    """
+
+    data: dict[str, Any]
+    label: str
+    separator: str
+
+    def at(self, key: str) -> str:
+        return f"{self.label}{self.separator}{key}"
+
+
 def env_name(base: str) -> str:
     """`stop.with` is set with `BACKUP_STOP_WITH`."""
     return ENV_PREFIX + base.upper().replace("-", "_").replace(".", "_")
 
 
-def _is_file_variable(name: str) -> bool:
-    """`BACKUP_X_FILE` reads the value of `BACKUP_X` from a file, unless it is a setting by itself."""
-    if not name.startswith(ENV_PREFIX) or not name.endswith("_FILE"):
-        return False
+def _removed_hint(name: str) -> str | None:
+    """Where a variable that doesn't exist any more moved to, None if it never existed or still exists."""
     rest = name[len(ENV_PREFIX) :]
-    return not (rest.endswith("_PASSWORD_FILE") and rest.startswith("LOCATION_")) and "_ENV_" not in rest
+    if rest.startswith("LOCATION_"):
+        return "define the location and its keys in BACKUP_LOCATIONS"
+    if rest == "NOTIFICATIONS_URLS":
+        return "set urls (or urls_file) in BACKUP_NOTIFICATIONS"
+    if rest == "NOTIFICATIONS_ON":
+        return "set on in BACKUP_NOTIFICATIONS"
+    for spec in KEYS.values():
+        if spec.inheritable and spec.name != "locations" and env_name(spec.name) == name:
+            return f"set {spec.name} in jobs.defaults of BACKUP_JOBS"
+    return None
+
+
+def _retired(name: str) -> str | None:
+    """The message for a variable that isn't supported (any more), None for all others."""
+    if not name.startswith(ENV_PREFIX):
+        return None
+    if name.endswith("_FILE") and name.removesuffix("_FILE") in _BLOCK_VARIABLES:
+        return (
+            f"{name} isn't supported, the blocks are configuration and not secrets: set password_file and env_files "
+            f"on a location in {LOCATIONS_VARIABLE} and urls_file in {NOTIFICATIONS_VARIABLE}"
+        )
+    base = name.removesuffix("_FILE")
+    if (hint := _removed_hint(base)) is not None:
+        return f"{name} was removed, {hint}"
+    return None
+
+
+def _is_file_variable(name: str) -> bool:
+    """`BACKUP_X_FILE` reads the value of `BACKUP_X` from a file. Not for the blocks and the removed variables."""
+    return name.startswith(ENV_PREFIX) and name.endswith("_FILE") and _retired(name) is None
 
 
 def resolve_file_variables(env: Mapping[str, str], problems: list[str]) -> dict[str, str]:
+    """Read `BACKUP_X_FILE` into `BACKUP_X`. Variables that were removed or can't have a `_FILE` are reported."""
+    for name in sorted(env):
+        if (message := _retired(name)) is not None:
+            problems.append(message)
     result = {k: v for k, v in env.items() if not _is_file_variable(k)}
     for name, path in env.items():
         if not _is_file_variable(name):
@@ -108,9 +160,38 @@ def _read_yaml(env: Mapping[str, str], problems: list[str]) -> tuple[str | None,
         return str(path), {}
     document = cast("dict[str, Any]", data)
     for key in document:
-        if key not in _TOP_LEVEL:
+        if key == "defaults":
+            problems.append(f"{path}: the top-level defaults section was removed, move it to jobs.defaults")
+        elif key not in _TOP_LEVEL:
             problems.append(f"{path}: unknown top-level key {key!r}, expected one of {', '.join(_TOP_LEVEL)}")
     return str(path), document
+
+
+def _read_block(env: Mapping[str, str], name: str, problems: list[str]) -> dict[str, Any]:
+    """The mapping in a block variable like `BACKUP_JOBS`. Not set, empty and only comments are all an empty mapping."""
+    raw = env.get(name)
+    if raw is None:
+        return {}
+    try:
+        data = yaml.load(raw, Loader=_YamlLoader)  # noqa: S506
+    except yaml.YAMLError as error:
+        if isinstance(error, yaml.MarkedYAMLError) and error.problem_mark is not None:
+            problems.append(f"{name}: line {error.problem_mark.line + 1}: {error.problem}")
+        else:
+            problems.append(f"{name}: {error}")
+        return {}
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        if name == LOCATIONS_VARIABLE and isinstance(data, str | list):
+            problems.append(
+                f"{name} is a map of locations now, a list of names was removed: "
+                f"define the locations here and set locations in jobs.defaults of {JOBS_VARIABLE}"
+            )
+        else:
+            problems.append(f"{name}: expected a mapping")
+        return {}
+    return {str(k): v for k, v in cast("dict[object, Any]", data).items()}
 
 
 def _mapping(value: object, where: str, problems: list[str]) -> dict[str, Any]:
@@ -125,7 +206,7 @@ def _mapping(value: object, where: str, problems: list[str]) -> dict[str, Any]:
 def layer_from_mapping(
     items: Mapping[str, Any], source: str, problems: list[str], *, inheritable_only: bool = False
 ) -> Layer:
-    """`source` is the text in front of the key in messages and in `backup config`, like `yaml defaults`."""
+    """`source` is the text in front of the key in messages and in `backup config`, like `yaml jobs.defaults`."""
     layer = Layer()
     for key, raw in items.items():
         where = f"{source}.{key}"
@@ -144,64 +225,28 @@ def layer_from_mapping(
     return layer
 
 
-def _defaults(yaml_defaults: dict[str, Any], env: Mapping[str, str], problems: list[str]) -> Layer:
-    layer = layer_from_mapping(yaml_defaults, "yaml defaults", problems, inheritable_only=True)
-    for spec in KEYS.values():
-        if spec.inheritable and (raw := env.get(env_name(spec.name))) is not None:
-            try:
-                layer.set(KeyRef(spec.name), raw, f"env {env_name(spec.name)}")
-            except ConfigError as error:
-                problems.append(f"{env_name(spec.name)}: {error}")
-    return layer
-
-
-def _split_location_env(rest: str) -> tuple[str, str] | None:
-    """`LOCATION_S3_PRUNE_SCHEDULE` is the field `prune_schedule` of the location `s3`."""
-    if match := _LOCATION_ENV.fullmatch(rest):
-        return match["name"].lower(), f"env.{match['var']}"
-    upper = rest.upper()
-    for name in sorted(LOCATION_FIELDS, key=len, reverse=True):
-        suffix = f"_{name.upper()}"
-        if upper.startswith("LOCATION_") and upper.endswith(suffix) and len(rest) > len("LOCATION_") + len(suffix):
-            return rest[len("LOCATION_") : -len(suffix)].lower(), name
-    return None
-
-
-def _locations(
-    yaml_locations: dict[str, Any], env: Mapping[str, str], problems: list[str]
-) -> dict[str, LocationConfig]:
-    raw: dict[str, dict[str, object]] = {}
+def _locations(sections: list[_Section], problems: list[str]) -> dict[str, LocationConfig]:
+    """The sections are merged per key, the last one wins. `env` and `env_files` are merged per variable."""
+    raw: dict[str, dict[str, Any]] = {}
     sources: dict[str, dict[str, str]] = {}
 
-    def put(location: str, key: str, value: object, source: str) -> None:
-        if key.startswith("env."):
-            raw.setdefault(location, {}).setdefault("env", {})
-            cast("dict[str, object]", raw[location]["env"])[key[4:]] = value
-        else:
-            raw.setdefault(location, {})[key] = value
-        sources.setdefault(location, {})[key] = source
-
-    for name, entry in yaml_locations.items():
-        fields = _mapping(entry, f"yaml locations.{name}", problems)
-        raw.setdefault(name, {})
-        for key, value in fields.items():
-            field_name = key.replace("-", "_")
-            if field_name == "env":
-                for var, var_value in _mapping(value, f"yaml locations.{name}.env", problems).items():
-                    put(name, f"env.{var}", var_value, f"yaml locations.{name}.env.{var}")
-            elif field_name in LOCATION_FIELDS:
-                put(name, field_name, value, f"yaml locations.{name}.{key}")
-            else:
-                problems.append(f"yaml locations.{name}: unknown key {key!r}")
-
-    for var, value in env.items():
-        if not var.startswith(ENV_PREFIX + "LOCATION_"):
-            continue
-        parts = _split_location_env(var[len(ENV_PREFIX) :])
-        if parts is None:
-            problems.append(f"{var}: unknown location setting")
-            continue
-        put(parts[0], parts[1], value, f"env {var}")
+    for section in sections:
+        for name, entry in section.data.items():
+            where = section.at(name)
+            fields = _mapping(entry, where, problems)
+            raw.setdefault(name, {})
+            for key, value in fields.items():
+                field_name = key.replace("-", "_")
+                if field_name not in LOCATION_FIELDS:
+                    problems.append(f"{where}: unknown key {key!r}")
+                elif field_name in ("env", "env_files"):
+                    merged = cast("dict[str, Any]", raw[name].setdefault(field_name, {}))
+                    for var, var_value in _mapping(value, f"{where}.{key}", problems).items():
+                        merged[var] = var_value
+                        sources.setdefault(name, {})[f"{field_name}.{var}"] = f"{where}.{key}.{var}"
+                else:
+                    raw[name][field_name] = value
+                    sources.setdefault(name, {})[field_name] = f"{where}.{key}"
 
     result: dict[str, LocationConfig] = {}
     for name, fields in raw.items():
@@ -219,13 +264,34 @@ def _locations(
                 message = "is required" if item["type"] == "missing" else item["msg"].removeprefix("Value error, ")
                 problems.append(f"{where}: {key} {message}" if item["type"] == "missing" else f"{where}: {message}")
             continue
+        location_sources = sources.get(name, {})
+        location = _with_env_files(name, location, location_sources, problems)
         if location.password and location.password_file:
             problems.append(f"location {name}: set either password or password_file, not both")
         has_restic_password = any(k.startswith("RESTIC_PASSWORD") for k in location.env)
         if not (location.password or location.password_file or has_restic_password):
             problems.append(f"location {name}: no password, set password_file (or password)")
-        result[name] = LocationConfig(name, location, sources.get(name, {}))
+        result[name] = LocationConfig(name, location, location_sources)
     return result
+
+
+def _with_env_files(name: str, location: Location, sources: dict[str, str], problems: list[str]) -> Location:
+    """Read the files of `env_files` and merge their content into `env`."""
+    if not location.env_files:
+        return location
+    env = dict(location.env)
+    for var, path in location.env_files.items():
+        where = sources.get(f"env_files.{var}", f"location {name}")
+        if var in location.env:
+            problems.append(f"{where}: {var} is set in env and in env_files of location {name}, use only one of them")
+            continue
+        try:
+            env[var] = Path(path).read_text(encoding="utf-8").rstrip("\r\n")
+        except OSError as error:
+            problems.append(f"{where}: can't read {path} for {var} of location {name}: {error.strerror}")
+            continue
+        sources[f"env.{var}"] = where
+    return location.model_copy(update={"env": env})
 
 
 def _parse_single[T](adapter: TypeAdapter[T], raw: object, default: T, where: str, problems: list[str]) -> Value[T]:
@@ -236,24 +302,79 @@ def _parse_single[T](adapter: TypeAdapter[T], raw: object, default: T, where: st
         return Value(default, "built-in default")
 
 
-def _yaml_jobs(entries: dict[str, Any], problems: list[str]) -> dict[str, YamlJob]:
+def _notifications(
+    sections: list[_Section], problems: list[str]
+) -> tuple[Value[tuple[str, ...]], Value[tuple[NotifyOn, ...]]]:
+    urls: Value[tuple[str, ...]] = Value((), "built-in default")
+    notify_on: Value[tuple[NotifyOn, ...]] = Value(("failure",), "built-in default")
+    urls_file: tuple[str, str] | None = None
+    for section in sections:
+        for key in section.data:
+            if key not in ("urls", "on", "urls_file"):
+                problems.append(f"{section.label}: unknown key {key!r}, expected urls, on or urls_file")
+        if "urls" in section.data:
+            urls = _parse_single(_urls, section.data["urls"], (), section.at("urls"), problems)
+        if "on" in section.data:
+            notify_on = _parse_single(_notify_on, section.data["on"], ("failure",), section.at("on"), problems)
+        if "urls_file" in section.data:
+            path = section.data["urls_file"]
+            if isinstance(path, str) and path:
+                urls_file = (path, section.at("urls_file"))
+            else:
+                problems.append(f"{section.at('urls_file')}: expected the path of a file")
+    if urls_file is not None:
+        path, source = urls_file
+        try:
+            lines = Path(path).read_text(encoding="utf-8").splitlines()
+        except OSError as error:
+            problems.append(f"{source}: can't read {path}: {error.strerror}")
+        else:
+            from_file = tuple(line.strip() for line in lines if line.strip() and not line.lstrip().startswith("#"))
+            urls = Value(urls.value + from_file, f"{urls.source}, {source}" if urls.value else source)
+    return urls, notify_on
+
+
+def _jobs(sections: list[_Section], problems: list[str]) -> tuple[Layer, dict[str, YamlJob]]:
+    """The defaults of all jobs (the key `defaults`) and the jobs for containers that can't carry labels.
+
+    The sections are merged per key, the last one wins."""
+    defaults = Layer()
+    entries: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+    for section in sections:
+        for name, entry in section.data.items():
+            source = section.at(name)
+            items = _mapping(entry, source, problems)
+            if name != JOB_DEFAULTS:
+                entries.setdefault(name, []).append((source, items))
+                continue
+            if "container" in items:
+                problems.append(
+                    f"{source}: defaults is reserved for the job defaults, a job can't be called defaults "
+                    "(container only exists on a job)"
+                )
+                items.pop("container")
+            defaults.values.update(layer_from_mapping(items, source, problems, inheritable_only=True).values)
+
     jobs: dict[str, YamlJob] = {}
-    for name, entry in entries.items():
-        source = f"yaml jobs.{name}"
-        items = _mapping(entry, source, problems)
-        container = items.pop("container", None)
+    for name, parts in entries.items():
+        container: object = None
+        enabled = True
+        layer = Layer()
+        for source, items in parts:
+            items = dict(items)
+            container = items.pop("container", container)
+            if "name" in items:
+                problems.append(f"{source}: name is the key of the job, remove it")
+                items.pop("name")
+            if "enable" in items:
+                enabled = _parse_single(_bool, items.pop("enable"), True, f"{source}.enable", problems).value
+            layer.values.update(layer_from_mapping(items, source, problems).values)
+        source = parts[-1][0]
         if not isinstance(container, str) or not container:
             problems.append(f"{source}: container is required, the name of the container to back up")
             continue
-        if "name" in items:
-            problems.append(f"{source}: name is the key of the job, remove it")
-            items.pop("name")
-        enabled = True
-        if "enable" in items:
-            enabled = _parse_single(_bool, items.pop("enable"), True, f"{source}.enable", problems).value
-        layer = layer_from_mapping(items, source, problems)
-        jobs[str(name)] = YamlJob(str(name), container, enabled, layer, source)
-    return jobs
+        jobs[name] = YamlJob(name, container, enabled, layer, source)
+    return defaults, jobs
 
 
 def load_global_config(env: Mapping[str, str]) -> GlobalConfig:
@@ -262,23 +383,18 @@ def load_global_config(env: Mapping[str, str]) -> GlobalConfig:
     env = resolve_file_variables(env, problems)
     file, document = _read_yaml(env, problems)
 
-    defaults = _defaults(_mapping(document.get("defaults"), "yaml defaults", problems), env, problems)
-    locations = _locations(_mapping(document.get("locations"), "yaml locations", problems), env, problems)
+    def sections(name: str, key: str, label: str) -> list[_Section]:
+        """The section in the file, then the one in the variable `name`: the variable wins."""
+        return [
+            _Section(_mapping(document.get(key), f"yaml {key}", problems), f"yaml {key}", "."),
+            _Section(_read_block(env, name, problems), label, " "),
+        ]
 
-    notifications = _mapping(document.get("notifications"), "yaml notifications", problems)
-    for key in notifications:
-        if key not in ("urls", "on"):
-            problems.append(f"yaml notifications: unknown key {key!r}, expected urls or on")
-    urls = Value((), "built-in default")
-    notify_on: Value[tuple[NotifyOn, ...]] = Value(("failure",), "built-in default")
-    if "urls" in notifications:
-        urls = _parse_single(_urls, notifications["urls"], (), "yaml notifications.urls", problems)
-    if "on" in notifications:
-        notify_on = _parse_single(_notify_on, notifications["on"], ("failure",), "yaml notifications.on", problems)
-    if (raw := env.get(ENV_PREFIX + "NOTIFICATIONS_URLS")) is not None:
-        urls = _parse_single(_urls, raw, (), "env BACKUP_NOTIFICATIONS_URLS", problems)
-    if (raw := env.get(ENV_PREFIX + "NOTIFICATIONS_ON")) is not None:
-        notify_on = _parse_single(_notify_on, raw, ("failure",), "env BACKUP_NOTIFICATIONS_ON", problems)
+    locations = _locations(sections(LOCATIONS_VARIABLE, "locations", f"env {LOCATIONS_VARIABLE}"), problems)
+    defaults, jobs = _jobs(sections(JOBS_VARIABLE, "jobs", f"env {JOBS_VARIABLE}"), problems)
+    urls, notify_on = _notifications(
+        sections(NOTIFICATIONS_VARIABLE, "notifications", f"env {NOTIFICATIONS_VARIABLE}"), problems
+    )
 
     concurrency: Value[int] = Value(1, "built-in default")
     if "concurrency" in document:
@@ -308,13 +424,10 @@ def load_global_config(env: Mapping[str, str]) -> GlobalConfig:
     if overdue_factor.value < 1:
         problems.append(f"{overdue_factor.source}: overdue_factor has to be at least 1")
 
-    jobs = _yaml_jobs(_mapping(document.get("jobs"), "yaml jobs", problems), problems)
-
     warnings: list[str] = []
-    known = {env_name(spec.name) for spec in KEYS.values() if spec.inheritable}
-    known |= {ENV_PREFIX + name for name in _RESERVED_ENV}
+    known = {ENV_PREFIX + name for name in _PLAIN_ENV} | set(_BLOCK_VARIABLES)
     for var in sorted(env):
-        if var.startswith(ENV_PREFIX) and var not in known and not var.startswith(ENV_PREFIX + "LOCATION_"):
+        if var.startswith(ENV_PREFIX) and var not in known and _retired(var) is None:
             warnings.append(f"{var}: unknown environment variable, ignored")
 
     if default_locations := defaults.get("locations"):

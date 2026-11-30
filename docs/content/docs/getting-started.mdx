@@ -31,8 +31,17 @@ services:
     image: ghcr.io/mauricenino/backup:latest
     environment:
       DOCKER_HOST: tcp://socket-proxy:2375
+      # Where backups go
+      BACKUP_LOCATIONS: |
+        local:
+          repository: /repos/local
+          password_file: /run/secrets/restic-password
+      # What every job inherits, so the containers only set what differs
+      BACKUP_JOBS: |
+        defaults:
+          schedule: '0 4 * * *'
+          retention: { daily: 3, weekly: 2, monthly: 2 }
     volumes:
-      - ./backup.yml:/config/backup.yml:ro
       # The data of the containers to back up, read-only
       - uploads:/sources/uploads:ro
       # Where the backups go
@@ -85,22 +94,17 @@ networks:
 
 ## 2. Describe where backups go
 
-```yaml title="backup.yml"
-defaults:
-  schedule: '0 4 * * *'
-  retention:
-    daily: 3
-    weekly: 2
-    monthly: 2
-
-locations:
-  local:
-    repository: /repos/local
-    password_file: /run/secrets/restic-password
-```
+The two variables of the `backup` service above hold YAML. `BACKUP_LOCATIONS` is a map of locations, here one local
+repository with its password in a Docker secret. `BACKUP_JOBS` has the `defaults` that every job inherits, so a
+container only sets what differs (the `db` service above runs hourly, everything else uses the nightly default).
 
 With a single location, containers use it without naming it. [Locations](configuration#locations) lists the settings of
-a location, and [Configuration](configuration) explains how defaults, locations and labels merge.
+a location, and [Configuration](configuration) explains how job defaults, locations and labels merge.
+
+<Callout>
+  Prefer a file? The same sections can be put in a `backup.yml` that you mount at `/config/backup.yml`, see [the
+  configuration file](configuration#the-configuration-file).
+</Callout>
 
 ## 3. Check it, then run it
 

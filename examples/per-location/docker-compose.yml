@@ -20,11 +20,21 @@ services:
     build: ../..
     environment:
       DOCKER_HOST: tcp://socket-proxy:2375
-      # Example only: production deployments must replace 1234 with a strong secret (openssl rand -base64 32).
-      BACKUP_LOCATION_LOCAL_PASSWORD: '1234'
-      BACKUP_LOCATION_S3_PASSWORD: '1234'
+      # Example only: production deployments must replace change-me with a strong secret (openssl rand -base64 32).
+      BACKUP_LOCATIONS: |
+        local:
+          repository: /repos/local
+          password: change-me
+        s3:
+          repository: s3:https://s3.eu-central-1.amazonaws.com/my-bucket/backups
+          password: change-me
+          env:
+            AWS_ACCESS_KEY_ID: change-me
+            AWS_SECRET_ACCESS_KEY: change-me
+      BACKUP_JOBS: |
+        defaults:
+          locations: [local, s3]
     volumes:
-      - ./backup.yml:/config/backup.yml:ro
       - uploads:/sources/uploads:ro
       - ./backups:/repos/local
       - backup-state:/state

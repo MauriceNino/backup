@@ -7,23 +7,27 @@ A **location** is a restic repository with its credentials. A job backs up to on
 provider or account doesn't take all backups with it. Locations are defined on the backup container only, see
 [YAML and environment reference](configuration#locations) for all settings.
 
-```yaml title="backup.yml"
-defaults:
-  schedule: '0 4 * * *'
-  locations: [local, s3]
-
-locations:
-  local:
-    repository: /repos/local
-    password_file: /run/secrets/restic-password
-  s3:
-    repository: s3:https://s3.eu-central-1.amazonaws.com/my-bucket/backups
-    password_file: /run/secrets/restic-password
-    env:
-      AWS_ACCESS_KEY_ID: AKIA...
-      AWS_SECRET_ACCESS_KEY: ...
+```yaml title="docker-compose.yml"
+backup:
+  environment:
+    BACKUP_LOCATIONS: |
+      local:
+        repository: /repos/local
+        password_file: /run/secrets/restic-password
+      s3:
+        repository: s3:https://s3.eu-central-1.amazonaws.com/my-bucket/backups
+        password_file: /run/secrets/restic-password
+        env:
+          AWS_ACCESS_KEY_ID: AKIA...
+        env_files:
+          AWS_SECRET_ACCESS_KEY: /run/secrets/aws-secret
+    BACKUP_JOBS: |
+      defaults:
+        schedule: '0 4 * * *'
+        locations: [local, s3]
 ```
 
+The examples on this page are the contents of `BACKUP_LOCATIONS` (or of `locations:` in a configuration file).
 Containers choose from the defined locations with `backup.locations`. The first one of a job is its **primary**.
 
 ## Modes
@@ -76,8 +80,7 @@ after the container is recreated or moved. They hold the paths as the backup con
 ## Backends
 
 The repository is anything restic supports. Credentials go in `env` of the location, which is only passed to restic for
-that location. Use `_FILE` variables of the environment for secrets that shouldn't sit in a YAML file, see
-[Secrets](configuration#secrets).
+that location. Use `env_files` for secrets that shouldn't sit in the Compose file, see [Secrets](configuration#secrets).
 
 ### Local directory
 
@@ -98,7 +101,8 @@ s3:
   password_file: /run/secrets/restic-password
   env:
     AWS_ACCESS_KEY_ID: AKIA...
-    AWS_SECRET_ACCESS_KEY: ...
+  env_files:
+    AWS_SECRET_ACCESS_KEY: /run/secrets/aws-secret
 ```
 
 For MinIO and others use their endpoint, `s3:http://minio:9000/backups`. A bucket that doesn't exist yet is created
@@ -113,7 +117,8 @@ rest:
 ```
 
 For a server with a login, `rest:https://user:password@host:8000/path` works. The password in the URL is hidden by
-`backup config`, and you can keep the whole URL in a secret file with `BACKUP_LOCATION_REST_REPOSITORY_FILE`.
+`backup config`. For a login that is a secret, use the `RESTIC_REST_USERNAME` and `RESTIC_REST_PASSWORD` variables in
+`env` and `env_files` instead of putting them in the URL.
 
 ### Backblaze B2
 
@@ -123,7 +128,8 @@ b2:
   password_file: /run/secrets/restic-password
   env:
     B2_ACCOUNT_ID: ...
-    B2_ACCOUNT_KEY: ...
+  env_files:
+    B2_ACCOUNT_KEY: /run/secrets/b2-key
 ```
 
 ### SFTP
@@ -154,6 +160,6 @@ point `RCLONE_CONFIG` at it in `env`.
 ## Choosing locations
 
 A sensible default is two places that fail in different ways: a local disk for fast restores, and a remote one for the
-day the host is gone. With the defaults above, the local disk is the primary (so a restore needs no internet), the
+day the host is gone. With the job defaults above, the local disk is the primary (so a restore needs no internet), the
 remote is a copy (so nothing is read twice and the hooks are done in seconds), and the remote can be served on a slower
 [schedule](schedules#per-location-schedules).

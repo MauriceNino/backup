@@ -180,8 +180,8 @@ docker compose exec backup backup snapshots              # all jobs that have sn
 docker compose exec backup backup restore shop-app --to /restore
 ```
 
-If the job isn't there any more, the location is the first of `defaults.locations` (or the only location). Name another
-with `--location`. To bring the container back, create it again with its volumes, then restore in place.
+If the job isn't there any more, the location is the first of `locations` in the job defaults (or the only location).
+Name another with `--location`. To bring the container back, create it again with its volumes, then restore in place.
 
 ### A new host (disaster recovery)
 
@@ -190,20 +190,25 @@ containers, and not the state or cache of the old host:
 
 ```bash
 docker run --rm \
-  -e BACKUP_LOCATION_S3_REPOSITORY=s3:https://s3.eu-central-1.amazonaws.com/my-bucket/backups \
-  -e BACKUP_LOCATION_S3_PASSWORD_FILE=/run/secrets/restic-password \
-  -e BACKUP_LOCATION_S3_ENV_AWS_ACCESS_KEY_ID=AKIA... \
-  -e BACKUP_LOCATION_S3_ENV_AWS_SECRET_ACCESS_KEY=... \
+  -e BACKUP_LOCATIONS='
+    s3:
+      repository: s3:https://s3.eu-central-1.amazonaws.com/my-bucket/backups
+      password_file: /run/secrets/restic-password
+      env:
+        AWS_ACCESS_KEY_ID: AKIA...
+      env_files:
+        AWS_SECRET_ACCESS_KEY: /run/secrets/aws-secret
+  ' \
   -v ./restic-password:/run/secrets/restic-password:ro \
+  -v ./aws-secret:/run/secrets/aws-secret:ro \
   -v ./restore:/restore \
   ghcr.io/mauricenino/backup:latest snapshots
 
 docker run ...same options... ghcr.io/mauricenino/backup:latest restore shop-app --to /restore
 ```
 
-Or start the backup container from your old Compose file and `backup.yml` on the new host and use the commands above.
-Then create the volumes of your containers and copy the restored files in, or restore in place once the containers
-exist.
+Or start the backup container from your old Compose file on the new host and use the commands above. Then create the
+volumes of your containers and copy the restored files in, or restore in place once the containers exist.
 
 <Callout type="warn">
   Without the password of the repository there is no way to read the backups, whatever else you have. Keep a copy of it

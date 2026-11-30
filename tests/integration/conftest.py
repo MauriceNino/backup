@@ -120,10 +120,11 @@ networks:
 """
 
 CONFIG = """
-defaults:
-  schedule: '@every 1h'
-  locations: [local]
-  retention: {last: 3}
+jobs:
+  defaults:
+    schedule: '@every 1h'
+    locations: [local]
+    retention: {last: 3}
 locations:
   local:
     repository: /repos/local

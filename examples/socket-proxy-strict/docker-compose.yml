@@ -18,10 +18,17 @@ services:
     build: ../..
     environment:
       DOCKER_HOST: tcp://socket-proxy:2375
-      # Example only: production deployments must replace 1234 with a strong secret (openssl rand -base64 32).
-      BACKUP_LOCATION_LOCAL_PASSWORD: '1234'
+      # Example only: production deployments must replace change-me with a strong secret (openssl rand -base64 32).
+      BACKUP_LOCATIONS: |
+        local:
+          repository: /repos/local
+          password: change-me
+      BACKUP_JOBS: |
+        defaults:
+          schedule: '0 4 * * *'
+          retention:
+            daily: 7
     volumes:
-      - ./backup.yml:/config/backup.yml:ro
       - uploads:/sources/uploads:ro
       - ./backups:/repos/local
       - backup-state:/state

@@ -1,9 +1,0 @@
-defaults:
-  locations: [local]
-  retention:
-    daily: 7
-    weekly: 4
-
-locations:
-  local:
-    repository: /repos/local

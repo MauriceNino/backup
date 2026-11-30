@@ -1,11 +1,11 @@
 ---
 title: Labels reference
-description: All labels a container can set, and how they merge with the defaults
+description: All labels a container can set, and how they merge with the job defaults
 ---
 
 Labels describe the backup of one container. Every label has the prefix `backup.`. The
-[YAML file](configuration#jobs-for-containers-without-labels) accepts the same keys without the prefix, so labels and
-YAML are two spellings of the same settings.
+[`BACKUP_JOBS` variable](configuration#jobs-for-containers-without-labels) accepts the same keys without the prefix, so
+labels and YAML are two spellings of the same settings.
 
 A label that isn't in this table is an error, so a typo (`backup.schedul`) doesn't silently turn into a missing backup.
 The job is shown with the problem by `backup jobs`.
@@ -47,15 +47,15 @@ Every key is merged on its own, so a container that only sets `backup.schedule` 
 retention. From lowest to highest priority:
 
 1. The built-in default.
-2. `defaults:` in the YAML file, then `BACKUP_*` environment variables of the backup container.
-3. The labels of the container (or its entry under `jobs:`).
+2. The [job defaults](configuration#job-defaults) (`defaults` in `BACKUP_JOBS`, over `jobs.defaults` of the file).
+3. The labels of the container (or its entry in `BACKUP_JOBS`).
 4. The [location's own settings](configuration#locations) (`retention`, `schedule`, `mode`, `on_error`), for that
    location.
 5. The per-location labels of the container (`backup.retention.s3`), for that location.
 
-So a location's own retention is stronger than `defaults:` and than the container's plain `backup.retention`, and only
-`backup.retention.<location>` overrides it. A location with its own schedule is served on it even for jobs that back up
-more often, and `backup.schedule.<location>` changes that for one job.
+So a location's own retention is stronger than the job defaults and than the container's plain `backup.retention`, and
+only `backup.retention.<location>` overrides it. A location with its own schedule is served on it even for jobs that
+back up more often, and `backup.schedule.<location>` changes that for one job.
 
 A hook phase (`pre`, `post`, `final`) replaces the default for that phase as a whole, lines are not merged.
 

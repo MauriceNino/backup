@@ -69,7 +69,7 @@ def default_locations(config: GlobalConfig) -> list[str]:
 
 
 def job_locations(config: GlobalConfig, job: Job | None) -> list[str]:
-    """The locations a job backs up to, in order. For a job that isn't there any more, those of the defaults."""
+    """The locations a job backs up to, in order. For a job that isn't there any more, those of the job defaults."""
     if job is not None and job.settings is not None:
         return [loc.name for loc in job.settings.locations]
     return default_locations(config)

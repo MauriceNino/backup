@@ -9,12 +9,13 @@ from backup.config.model import GlobalConfig
 ConfigFactory = Callable[..., GlobalConfig]
 
 BASIC_YAML = """
-defaults:
-  schedule: '0 4 * * *'
-  locations: [local, s3]
-  retention:
-    daily: 3
-    weekly: 2
+jobs:
+  defaults:
+    schedule: '0 4 * * *'
+    locations: [local, s3]
+    retention:
+      daily: 3
+      weekly: 2
 
 locations:
   local:
