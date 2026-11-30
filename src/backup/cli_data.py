@@ -15,6 +15,7 @@ from backup.containers import StopError, StopGroup, StoppedStore, start_containe
 from backup.discovery import Discovery, try_discover
 from backup.docker.client import ContainerActionError
 from backup.dump import restore_shell
+from backup.forget import ForgetEntry, ForgetError, plan_forget
 from backup.jobs import Job
 from backup.restic import Repository, ResticError, run_raw, stream_file
 from backup.restore import (
@@ -230,6 +231,82 @@ def cmd_restic(config: GlobalConfig, location: str, args: Sequence[str]) -> int:
         return run_raw(config.locations[location].location, arguments)
     except ResticError as error:
         raise CommandFailedError(str(error)) from None
+
+
+def cmd_forget_job(
+    config: GlobalConfig,
+    discovery: Discovery,
+    names: Sequence[str],
+    unseen_for: int | None,
+    location: str | None,
+    *,
+    prune: bool,
+    force: bool,
+    dry_run: bool,
+    yes: bool,
+    cancel: threading.Event,
+) -> int:
+    """Remove all snapshots of jobs that are gone from the repositories."""
+    if location is not None and location not in config.locations:
+        raise CommandFailedError(f"Unknown location {location!r}. Locations: {', '.join(config.locations) or 'none'}")
+    locations = [location] if location else list(config.locations)
+    repos = {name: _repository(config, name, cancel) for name in locations}
+    found: dict[str, list[SnapshotInfo]] = {}
+    for name, repo in repos.items():
+        try:
+            found[name] = repo.snapshots()
+        except ResticError as error:
+            # With a location missing, a job could look old that has recent snapshots there
+            raise CommandFailedError(f"{name}: {error}\nNothing was changed.") from None
+    existing = None if discovery.jobs is None else {job.name for job in discovery.jobs}
+    now = datetime.now().astimezone()
+    try:
+        entries = plan_forget(found, existing, names, unseen_for, now, force=force)
+    except ForgetError as error:
+        raise CommandFailedError(str(error)) from None
+    if not entries:
+        _out(f"No job to remove: none is gone for {unseen_for} days or more.\n")
+        return 0
+    from backup.render import table
+
+    rows = [
+        ("JOB", "LOCATION", "SNAPSHOTS", "NEWEST"),
+        *((e.job, e.location, str(len(e.snapshots)), _when(e.newest)) for e in entries),
+    ]
+    _out("\n".join(table(rows)) + "\n")
+    if existing is None and names:
+        _out(f"Docker can't be reached ({discovery.error}), so it wasn't checked that these jobs are gone.\n")
+    if dry_run:
+        _out("Dry run, nothing was changed.\n")
+        return 0
+    total = sum(len(e.snapshots) for e in entries)
+    later = "" if prune else " Their data is removed from the repositories by the next prune."
+    _confirm(f"This forgets {total} snapshots of {len({e.job for e in entries})} job(s) for good.{later}", yes)
+    return _forget_entries(entries, repos, prune)
+
+
+def _forget_entries(entries: Sequence[ForgetEntry], repos: Mapping[str, Repository], prune: bool) -> int:
+    failed = False
+    touched: list[str] = []
+    for entry in entries:
+        try:
+            repos[entry.location].forget_snapshots([s.id for s in entry.snapshots])
+        except ResticError as error:
+            _err(f"{entry.job} in {entry.location}: {error}\n")
+            failed = True
+            continue
+        _out(f"Forgot {len(entry.snapshots)} snapshots of {entry.job} in {entry.location}\n")
+        if entry.location not in touched:
+            touched.append(entry.location)
+    if prune:
+        for name in touched:
+            _out(f"Pruning {name}, which can take a while\n")
+            try:
+                repos[name].prune()
+            except ResticError as error:
+                _err(f"{name}: {error}\n")
+                failed = True
+    return 1 if failed else 0
 
 
 WRITABLE_MOUNTS = "/writable"
@@ -548,6 +625,22 @@ def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]")
         "--no-keep", action="store_true", help="in place: delete the old data instead of moving it aside"
     )
 
+    forget = commands.add_parser(
+        "forget-job", help="remove all snapshots of jobs that don't exist any more from the repositories"
+    )
+    forget.add_argument("jobs", nargs="*", metavar="JOB", help="the jobs to remove")
+    forget.add_argument(
+        "--unseen-for",
+        type=int,
+        metavar="DAYS",
+        help="instead of naming jobs: every job that isn't on this host and has no snapshot from the last DAYS days",
+    )
+    forget.add_argument("--location", metavar="NAME", help="only this location")
+    forget.add_argument("--prune", action="store_true", help="also prune now, instead of on the prune schedule")
+    forget.add_argument("--force", action="store_true", help="also remove a job that still exists")
+    forget.add_argument("--yes", action="store_true", help="don't ask")
+    forget.add_argument("--dry-run", action="store_true", help="only say what would happen")
+
     raw = commands.add_parser("restic", help="run restic with the credentials of a location")
     raw.add_argument("location", metavar="LOCATION")
     raw.add_argument("args", nargs=argparse.REMAINDER, metavar="-- ARGS")
@@ -567,6 +660,19 @@ def run_data_command(
                 return cmd_files(config, discovery, args.job, args.snapshot, args.path, args.location)
             case "diff":
                 return cmd_diff(config, discovery, args.job, args.first, args.second, args.location)
+            case "forget-job":
+                return cmd_forget_job(
+                    config,
+                    discovery,
+                    args.jobs,
+                    args.unseen_for,
+                    args.location,
+                    prune=args.prune,
+                    force=args.force,
+                    dry_run=args.dry_run,
+                    yes=args.yes,
+                    cancel=cancel,
+                )
             case _:
                 restore_args = RestoreArguments(
                     args.job,

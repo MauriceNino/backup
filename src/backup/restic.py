@@ -390,6 +390,13 @@ class Repository:
         if done.code != 0:
             raise ResticError(f"restic forget failed: {_problem(done)}")
 
+    def forget_snapshots(self, ids: Sequence[str]) -> None:
+        """Forget these snapshots, whatever job or retention. Their data stays until the next prune."""
+        for start in range(0, len(ids), 100):
+            done = self._call("forget", "--quiet", *ids[start : start + 100])
+            if done.code != 0:
+                raise ResticError(f"restic forget failed: {_problem(done)}")
+
     def prune(self) -> None:
         done = self._call("prune", "--quiet")
         if done.code != 0:

@@ -1,7 +1,7 @@
 import argparse
 import threading
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -264,3 +264,92 @@ class TestReadOnlyRestore:
         assert "/var/www/up read-only itself" in text
         assert "docker compose run" not in text
 
+
+class TestForgetJob:
+    def snapshots(self, job: str, days_ago: int, location: str) -> SnapshotInfo:
+        when = datetime.now(UTC) - timedelta(days=days_ago)
+        return SnapshotInfo(f"{job}{days_ago}".ljust(8, "0"), when, (f"job:{job}",), ("/s",), 1, location)
+
+    def run(
+        self, monkeypatch: pytest.MonkeyPatch, existing: list[str] | None, **kwargs: object
+    ) -> tuple[int, list[tuple[str, list[str]]], list[str]]:
+        forgotten: list[tuple[str, list[str]]] = []
+        pruned: list[str] = []
+        data = {
+            "a": [self.snapshots("gone", 40, "a"), self.snapshots("gone", 50, "a"), self.snapshots("live", 90, "a")],
+            "b": [self.snapshots("gone", 40, "b")],
+        }
+        monkeypatch.setattr(cli_data.Repository, "snapshots", lambda repo, job=None: data[repo.name])  # pyright: ignore[reportUnknownLambdaType]
+        monkeypatch.setattr(
+            cli_data.Repository, "forget_snapshots", lambda repo, ids: forgotten.append((repo.name, list(ids)))
+        )
+        monkeypatch.setattr(cli_data.Repository, "prune", lambda repo: pruned.append(repo.name))
+        jobs = None if existing is None else [type("J", (), {"name": name})() for name in existing]
+        discovery = Discovery(None, jobs, None if jobs is not None else "no docker")  # pyright: ignore[reportArgumentType]
+        monkeypatch.setattr(cli_data, "try_discover", lambda _c, _e: discovery)
+        options: dict[str, object] = dict(jobs=[], unseen_for=None, location=None, prune=False, force=False,
+                                          dry_run=False, yes=True)  # fmt: skip
+        code = run_data_command(
+            "forget-job", namespace(**{**options, **kwargs}), load_global_config(ENV), {}, threading.Event()
+        )
+        return code, forgotten, pruned
+
+    def test_named_job_is_forgotten_everywhere(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        code, forgotten, pruned = self.run(monkeypatch, ["live"], jobs=["gone"])
+
+        assert code == 0
+        assert [(name, len(ids)) for name, ids in forgotten] == [("a", 2), ("b", 1)]
+        assert pruned == []
+        assert "Forgot 2 snapshots of gone in a" in capsys.readouterr().out
+
+    def test_unseen_for_leaves_existing_and_recent_jobs(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        code, forgotten, _ = self.run(monkeypatch, ["live"], unseen_for=45)
+
+        assert code == 0
+        # `gone` has a snapshot from 40 days ago, so it isn't 45 days gone yet
+        assert forgotten == []
+
+        code, forgotten, _ = self.run(monkeypatch, ["live"], unseen_for=30)
+
+        assert [name for name, _ in forgotten] == ["a", "b"]
+
+    def test_dry_run_and_location_and_prune(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        code, forgotten, _ = self.run(monkeypatch, [], jobs=["gone"], dry_run=True)
+
+        assert (code, forgotten) == (0, [])
+        assert "Dry run" in capsys.readouterr().out
+
+        code, forgotten, pruned = self.run(monkeypatch, [], jobs=["gone"], location="b", prune=True)
+
+        assert [name for name, _ in forgotten] == ["b"]
+        assert pruned == ["b"]
+
+    def test_existing_job_is_refused_and_unknown_location_too(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        code, forgotten, _ = self.run(monkeypatch, ["live"], jobs=["live"])
+
+        assert (code, forgotten) == (1, [])
+        assert "still exists" in capsys.readouterr().err
+        code, _, _ = self.run(monkeypatch, [], jobs=["gone"], location="zz")
+        assert code == 1
+        assert "Unknown location 'zz'" in capsys.readouterr().err
+
+    def test_without_docker_only_named_jobs(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        assert self.run(monkeypatch, None, unseen_for=30)[0] == 1
+        assert "Docker" in capsys.readouterr().err
+        code, forgotten, _ = self.run(monkeypatch, None, jobs=["gone"])
+        assert code == 0
+        assert len(forgotten) == 2
+        assert "wasn't checked" in capsys.readouterr().out
+
+    def test_parser(self) -> None:
+        args = build_parser().parse_args(["forget-job", "a", "b", "--unseen-for", "30", "--prune"])
+
+        assert (args.jobs, args.unseen_for, args.prune) == (["a", "b"], 30, True)

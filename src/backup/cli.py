@@ -316,7 +316,7 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None
             return cli_helpers.run_exec(args.container, args.user, args.argv, env)
         case "_sqlite":
             return cli_helpers.run_sqlite(args.path)
-        case "snapshots" | "files" | "diff" | "restore" | "restic":
+        case "snapshots" | "files" | "diff" | "restore" | "forget-job" | "restic":
             return cmd_data(args.command, args, env)
         case "healthcheck":
             return cmd_healthcheck(env)

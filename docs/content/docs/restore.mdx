@@ -210,6 +210,37 @@ exist.
   outside of the host.
 </Callout>
 
+## Removing jobs that are gone
+
+Retention is applied after each backup of a job, so the snapshots of a container you removed are never forgotten: no
+backup runs for it any more. `backup forget-job` removes them:
+
+```bash
+docker compose exec backup backup forget-job old-app --dry-run      # what would go
+docker compose exec backup backup forget-job old-app                # ask, then forget it in all locations
+docker compose exec backup backup forget-job --unseen-for 90        # every job that is gone and has no snapshot for 90 days
+```
+
+```text
+JOB      LOCATION  SNAPSHOTS  NEWEST
+old-app  local     12         2026-08-30 04:00
+old-app  s3        12         2026-08-30 04:00
+```
+
+- A job that still exists on this host is refused, as its next backup would start from scratch. `--force` overrides
+  that.
+- With `--unseen-for`, a job counts as gone when it is not on this host **and** its newest snapshot in all the looked at
+  locations is older than the given days. A container that is only stopped is also not found (unless
+  `BACKUP_INCLUDE_STOPPED=true`), so pick a number of days that is longer than you ever keep one stopped.
+- If any location can't be read, nothing is removed, because a job could look old only because its recent snapshots are
+  in the location that failed. `--location` limits it to one location.
+- Forgetting only marks the snapshots as gone. The space comes back with the next [prune](schedules#prune-and-check), or
+  right away with `--prune`.
+
+<Callout type="warn">
+  This can't be undone. Without the snapshots there is nothing to restore from, so look at the `--dry-run` first.
+</Callout>
+
 ## Anything else: raw restic
 
 ```bash

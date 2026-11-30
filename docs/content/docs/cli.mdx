@@ -99,6 +99,25 @@ backup restore JOB [SNAPSHOT] [--location NAME] [--path PATH...] [--to DIR | --i
 They read the primary location of the job, or the one named by `--location`. They work without Docker access, if the
 location is named or the defaults say which one it is.
 
+## backup forget-job
+
+```bash
+backup forget-job JOB [JOB...] [--location NAME] [--prune] [--dry-run] [--yes]
+backup forget-job --unseen-for DAYS [--location NAME] [--prune] [--dry-run] [--yes]
+```
+
+Removes every snapshot of a job from the repositories. Retention only ever looks at jobs that still run, so the
+snapshots of a container that you removed stay forever until you do this. See
+[Removing jobs that are gone](restore#removing-jobs-that-are-gone).
+
+With job names it removes those jobs, in all locations or in the one named by `--location`. A job that still exists on
+this host is refused (`--force` overrides that). With `--unseen-for DAYS` it removes every job that is not on this host
+and whose newest snapshot, in all the locations it is looked for in, is older than that many days. That needs Docker, to
+know what is gone.
+
+It prints what it would remove and asks first (`--yes` skips that, `--dry-run` only prints). The data of the forgotten
+snapshots leaves the repository with the next [prune](schedules#prune-and-check), or right away with `--prune`.
+
 ## backup restic
 
 ```bash
