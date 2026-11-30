@@ -13,21 +13,21 @@ labels: what to back up, when, where to, and what to run before and after. Backu
 
 - **No 1:1 coupling.** One backup container serves the whole host. A container opts in with `backup.enable`, and nothing
   is backed up unless it asks for it.
-- **Several [locations](locations).** A local directory, S3, B2, SFTP, a REST server or anything rclone supports, each
-  with its own retention and schedule.
-- **Settings merge key by key.** A container only sets what differs from the [defaults](configuration#defaults): the
-  database hourly, a file share nightly.
+- **Several [locations](./locations.mdx).** A local directory, S3, B2, SFTP, a REST server or anything rclone supports,
+  each with its own retention and schedule.
+- **Settings merge key by key.** A container only sets what differs from the [defaults](./configuration.mdx#defaults):
+  the database hourly, a file share nightly.
 - **Any Docker Compose setup.** Web apps, databases, home lab services or game servers. Everything a container needs is
-  spelled out in its [labels](labels), nothing depends on a particular image.
-- **Works behind a [Docker socket proxy](socket-proxy)** with a strict allowlist.
+  spelled out in its [labels](./labels.mdx), nothing depends on a particular image.
+- **Works behind a [Docker socket proxy](./socket-proxy.mdx)** with a strict allowlist.
 
 <Callout type="warn">
-  This project is under development and nothing is released yet. These docs grow together with the code, so they only
-  describe what already exists. Right now the tool backs up the files of containers to several [locations](locations),
-  runs [hooks](hooks), applies retention, prunes and checks, and runs everything on [schedules](schedules). You can
-  [list and restore](restore) backups, into a directory or in place. Databases are backed up with [dumps](dumps), and
-  containers can be [stopped](stopping) during their backup, and [notifications and pings](notifications) tell you how
-  it went.
+  This project is under development and nothing is released yet. These docs only describe what already exists.
 </Callout>
 
-Start with [Getting started](getting-started), then read how the [concepts](concepts) fit together.
+## Where to go next
+
+- [Getting started](./getting-started.mdx): a web app and its database backed up in a few minutes.
+- [Concepts](./concepts.mdx): how jobs, locations and mounts fit together.
+- [Examples](./examples.mdx): complete setups for common stacks.
+- [Listing and restoring](./restore.mdx): getting your data back, which is the point of it all.

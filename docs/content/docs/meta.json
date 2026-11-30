@@ -1,22 +1,24 @@
 {
   "pages": [
+    "---Start---",
     "index",
     "getting-started",
     "concepts",
+    "examples",
+    "---Guides---",
     "locations",
     "schedules",
     "dumps",
     "stopping",
     "hooks",
-    "restore",
     "notifications",
-    "examples",
-    "faq",
+    "restore",
     "---Reference---",
     "labels",
     "configuration",
     "cli",
-    "---Security---",
-    "socket-proxy"
+    "---More---",
+    "socket-proxy",
+    "faq"
   ]
 }
