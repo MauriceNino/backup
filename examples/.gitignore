@@ -1,0 +1,7 @@
+# Created by running the examples: the backup repositories and the data of the servers
+**/backups/
+**/data/**
+# Keep the empty directories the servers need to start (Docker would create them as root)
+!**/data/
+!**/data/*/
+!**/data/*/.gitkeep

@@ -21,7 +21,7 @@ KEEP = ("ghcr.io/mauricenino/backup", "wollomatic/socket-proxy")
 def prepare(example: Path, target: Path) -> str:
     """Copy the example, and return the name of its Compose project."""
     text = (example / "docker-compose.yml").read_text()
-    text = text.replace("ghcr.io/mauricenino/backup:latest", IMAGE)
+    text = re.sub(r"^    build: \.\./\.\.$", f"    image: {IMAGE}", text, flags=re.MULTILINE)
     text = re.sub(r"^    entrypoint: .*\n", "", text, flags=re.MULTILINE)
     # Apps become a sleeping container, so the labels and mounts are the real ones
     text = re.sub(
@@ -31,12 +31,11 @@ def prepare(example: Path, target: Path) -> str:
         flags=re.MULTILINE,
     )
     text = re.sub(
-        r"group_add:\n\s+- '999'[^\n]*", f"group_add:\n      - '{Path('/var/run/docker.sock').stat().st_gid}'", text
+        r"group_add:\n(?:\s+#[^\n]*\n)?\s+- '[^\n]*'", f"group_add:\n      - '{Path('/var/run/docker.sock').stat().st_gid}'", text
     )
     (target / "docker-compose.yml").write_text(text)
     (target / "backup.yml").write_text((example / "backup.yml").read_text())
-    for name in ("restic-password.txt", "notification-urls.txt"):
-        (target / name).write_text("discord://id/token\n" if "urls" in name else "pw\n")
+
     (target / "data").mkdir()
     for child in ("proxy", "lobby", "survival"):
         (target / "data" / child).mkdir()

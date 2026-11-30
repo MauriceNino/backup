@@ -12,9 +12,13 @@ services:
       backup.ping: https://hc-ping.com/your-uuid
 
   backup:
-    image: ghcr.io/mauricenino/backup:latest
+    # Builds the image from this checkout. Production deployments must replace build with
+    # image: ghcr.io/mauricenino/backup:latest
+    build: ../..
     environment:
       DOCKER_HOST: tcp://socket-proxy:2375
+      # Example only: production deployments must replace 1234 with a strong secret (openssl rand -base64 32).
+      BACKUP_LOCATION_LOCAL_PASSWORD: '1234'
       BACKUP_NOTIFICATIONS_URLS_FILE: /run/secrets/notification-urls
       BACKUP_NOTIFICATIONS_ON: failure,warning
     volumes:
@@ -22,9 +26,9 @@ services:
       - uploads:/sources/uploads:ro
       - ./backups:/repos/local
       - backup-state:/state
-    secrets:
-      - restic-password
-      - notification-urls
+    configs:
+      - source: notification-urls
+        target: /run/secrets/notification-urls
     networks:
       - default
       - docker-socket
@@ -32,7 +36,8 @@ services:
   socket-proxy:
     image: wollomatic/socket-proxy:1
     group_add:
-      - '999' # stat -c %g /var/run/docker.sock
+      # Group ID of the Docker socket. Set it once with: export MAURICENINO_BACKUP_DOCKER_GID=$(stat -c %g /var/run/docker.sock)
+      - '${MAURICENINO_BACKUP_DOCKER_GID:-954}'
     command:
       - '-allowfrom=backup'
       - '-listenip=0.0.0.0'
@@ -43,11 +48,10 @@ services:
     networks:
       - docker-socket
 
-secrets:
-  restic-password:
-    file: ./restic-password.txt # openssl rand -base64 32 > restic-password.txt
+configs:
   notification-urls:
-    file: ./notification-urls.txt # one line, comma-separated: discord://id/token,ntfy://ntfy.sh/my-backups
+    # Example only: replace with your own comma-separated URLs, e.g. discord://id/token,ntfy://ntfy.sh/my-backups
+    content: discord://id/token
 
 volumes:
   uploads:

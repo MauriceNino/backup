@@ -15,16 +15,19 @@ services:
       backup.retention.s3: daily=14,weekly=8,monthly=12
 
   backup:
-    image: ghcr.io/mauricenino/backup:latest
+    # Builds the image from this checkout. Production deployments must replace build with
+    # image: ghcr.io/mauricenino/backup:latest
+    build: ../..
     environment:
       DOCKER_HOST: tcp://socket-proxy:2375
+      # Example only: production deployments must replace 1234 with a strong secret (openssl rand -base64 32).
+      BACKUP_LOCATION_LOCAL_PASSWORD: '1234'
+      BACKUP_LOCATION_S3_PASSWORD: '1234'
     volumes:
       - ./backup.yml:/config/backup.yml:ro
       - uploads:/sources/uploads:ro
       - ./backups:/repos/local
       - backup-state:/state
-    secrets:
-      - restic-password
     networks:
       - default
       - docker-socket
@@ -32,7 +35,8 @@ services:
   socket-proxy:
     image: wollomatic/socket-proxy:1
     group_add:
-      - '999' # stat -c %g /var/run/docker.sock
+      # Group ID of the Docker socket. Set it once with: export MAURICENINO_BACKUP_DOCKER_GID=$(stat -c %g /var/run/docker.sock)
+      - '${MAURICENINO_BACKUP_DOCKER_GID:-954}'
     command:
       - '-allowfrom=backup'
       - '-listenip=0.0.0.0'
@@ -42,10 +46,6 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     networks:
       - docker-socket
-
-secrets:
-  restic-password:
-    file: ./restic-password.txt # openssl rand -base64 32 > restic-password.txt
 
 volumes:
   uploads:

@@ -8,9 +8,7 @@ defaults:
 locations:
   local:
     repository: /repos/local
-    password_file: /run/secrets/restic-password
   offsite:
     repository: sftp:backup@backup.example.com:/srv/restic
-    password_file: /run/secrets/restic-password
     mode: direct
     on_error: warn

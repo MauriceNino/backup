@@ -4,10 +4,8 @@ defaults:
 locations:
   local:
     repository: /repos/local
-    password_file: /run/secrets/restic-password
   s3:
     repository: s3:https://s3.eu-central-1.amazonaws.com/my-bucket/backups
-    password_file: /run/secrets/restic-password
     env:
       AWS_ACCESS_KEY_ID: change-me
       AWS_SECRET_ACCESS_KEY: change-me

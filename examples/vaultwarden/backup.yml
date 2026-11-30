@@ -8,4 +8,3 @@ defaults:
 locations:
   local:
     repository: /repos/local
-    password_file: /run/secrets/restic-password
