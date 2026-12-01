@@ -384,6 +384,10 @@ def _rerun_command(plan: RestorePlan, args: "RestoreArguments", service: str = "
         parts += ["--path", path]
     if args.no_keep:
         parts.append("--no-keep")
+    if args.no_stop:
+        parts.append("--no-stop")
+    if args.no_start:
+        parts.append("--no-start")
     return " ".join(shlex.quote(part) for part in parts)
 
 
@@ -399,9 +403,12 @@ class RestoreArguments:
         yes: bool,
         dry_run: bool,
         no_keep: bool,
+        no_stop: bool = False,
+        no_start: bool = False,
     ) -> None:
         self.job, self.snapshot, self.location, self.paths = job, snapshot, location, list(paths)
         self.to, self.in_place, self.yes, self.dry_run, self.no_keep = to, in_place, yes, dry_run, no_keep
+        self.no_stop, self.no_start = no_stop, no_start
 
 
 def _own_service(discovery: Discovery) -> str:
@@ -496,8 +503,9 @@ def cmd_restore(
     except (RestoreError, ResticError) as error:
         raise CommandFailedError(str(error)) from None
 
-    stop = bool(args.in_place and job and job.target and job.target.running)
-    for number, line in enumerate(describe_plan(plan, target_name, name, stop)):
+    running = bool(args.in_place and job and job.target and job.target.running)
+    stop = running and not args.no_stop
+    for number, line in enumerate(describe_plan(plan, target_name, name, stop, running, not args.no_start)):
         _out((_bold(line) if number == 0 else line.replace("  ->  ", _dim("  ->  "))) + "\n")
     if args.in_place:
         # Also for a dry run: it should say what the real thing would do, and that includes failing here
@@ -571,7 +579,12 @@ def _perform(
                 group = stop_containers(discovery.source, store, key, [container])
             touched = True
             files = in_place(plan)
-            if group is not None:
+            if group is not None and args.no_start:
+                # Left stopped on purpose, so the record mustn't start it again after a restart
+                store.clear(key)
+                _say("info", f"{container} is left stopped. Start it with: docker start {container}")
+                group = None
+            elif group is not None:
                 assert discovery.source is not None
                 _say("info", f"Starting {container}")
                 report = start_containers(discovery.source, store, group)
@@ -692,12 +705,18 @@ def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]")
     restore.add_argument("--path", action="append", default=[], metavar="PATH", help="only this path of the container")
     where = restore.add_mutually_exclusive_group()
     where.add_argument("--to", metavar="DIR", help=f"restore into this directory (default {DEFAULT_RESTORE_DIRECTORY})")
-    where.add_argument("--in-place", action="store_true", help="replace the data of the container, which is stopped")
+    where.add_argument(
+        "--in-place", action="store_true", help="replace the data of the container, which is stopped meanwhile"
+    )
     restore.add_argument("--yes", action="store_true", help="don't ask")
     restore.add_argument("--dry-run", action="store_true", help="only say what would happen")
     restore.add_argument(
         "--no-keep", action="store_true", help="in place: delete the old data instead of moving it aside"
     )
+    restore.add_argument(
+        "--no-stop", action="store_true", help="in place: don't stop the container (so it isn't started either)"
+    )
+    restore.add_argument("--no-start", action="store_true", help="in place: leave the container stopped afterwards")
 
     forget = commands.add_parser(
         "forget-job", help="remove all snapshots of jobs that don't exist any more from the repositories"
@@ -758,6 +777,8 @@ def run_data_command(
                     args.yes,
                     args.dry_run,
                     args.no_keep,
+                    args.no_stop,
+                    args.no_start,
                 )
                 return cmd_restore(config, discovery, restore_args, cancel, env)
     except CommandFailedError as error:

@@ -88,6 +88,13 @@ class TestParser:
         assert args.yes
         assert args.no_keep
 
+    def test_stopping_and_starting_can_be_turned_off(self) -> None:
+        args = build_parser().parse_args(["restore", "shop", "--in-place", "--no-stop", "--no-start"])
+        default = build_parser().parse_args(["restore", "shop", "--in-place"])
+
+        assert (args.no_stop, args.no_start) == (True, True)
+        assert (default.no_stop, default.no_start) == (False, False)
+
     def test_snapshot_defaults_to_latest(self) -> None:
         assert build_parser().parse_args(["restore", "shop"]).snapshot == "latest"
         assert build_parser().parse_args(["files", "shop"]).snapshot == "latest"
@@ -134,6 +141,20 @@ def test_rerun_command_mounts_the_data_again_somewhere_writable(tmp_path: Path) 
     )
 
 
+def test_rerun_command_passes_on_no_stop_and_no_start() -> None:
+    volume = Mount("volume", "/sources/up", "", "shop_up", True)
+    plan: RestorePlan = plan_restore(
+        SNAPSHOT,
+        ["/var/www/up"],
+        stamp="s",
+        node_type=lambda _f: "dir",
+        current={"/var/www/up": Source("/var/www/up", "/sources/up", volume, writable=False)},
+    )
+    args = RestoreArguments("shop", "latest", None, [], None, True, False, False, False, True, True)
+
+    assert _rerun_command(plan, args, "backup").endswith("--in-place --no-stop --no-start")
+
+
 class TestRunDataCommand:
     def run(self, command: str, config: GlobalConfig, **kwargs: object) -> int:
         args = namespace(**kwargs)
@@ -155,7 +176,7 @@ class TestRunDataCommand:
 
         code = self.run(
             "restore", config, job="x", snapshot="latest", location="a", path=[], to="/r", in_place=True,
-            yes=False, dry_run=False, no_keep=False,
+            yes=False, dry_run=False, no_keep=False, no_stop=False, no_start=False,
         )  # fmt: skip
 
         assert code == 1
@@ -170,7 +191,7 @@ class TestRunDataCommand:
 
         code = self.run(
             "restore", config, job="shop", snapshot="latest", location="a", path=[], to=None, in_place=True,
-            yes=True, dry_run=False, no_keep=False,
+            yes=True, dry_run=False, no_keep=False, no_stop=False, no_start=False,
         )  # fmt: skip
 
         assert code == 1
@@ -231,7 +252,7 @@ class TestReadOnlyRestore:
         monkeypatch.setattr(cli_data, "try_discover", lambda _c, _e: discovery)
         code = TestRunDataCommand().run(
             "restore", load_global_config(ENV), job="shop", snapshot="latest", location="a", path=["/var/www/up"],
-            to=None, in_place=True, yes=True, dry_run=dry_run, no_keep=False,
+            to=None, in_place=True, yes=True, dry_run=dry_run, no_keep=False, no_stop=False, no_start=False,
         )  # fmt: skip
         captured = capsys.readouterr()
         return code, captured.out + captured.err

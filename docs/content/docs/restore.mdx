@@ -119,6 +119,8 @@ Or start your old Compose file on the new host, and restore in place once the co
 - `--to DIR` restores into another directory than `/restore`. `--yes` skips the question, and is needed without a
   terminal.
 - `--no-keep` deletes the old data instead of keeping it in `.before-restore-<time>`.
+- `--no-stop` restores while the container keeps running, and so doesn't start it afterwards. `--no-start` stops the
+  container as usual, but leaves it stopped afterwards, for example to look at the data first.
 - With several folders, they are restored one after the other. If one fails, the earlier ones are already replaced.
 - If something fails after the container was stopped, it stays stopped, since starting an app on half-restored data is
   worse.

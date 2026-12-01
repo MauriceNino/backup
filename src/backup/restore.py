@@ -170,7 +170,14 @@ def not_writable(plan: RestorePlan) -> list[Source]:
     return [item.source for item in plan.items if item.source is not None and not item.source.writable]
 
 
-def describe_plan(plan: RestorePlan, container: str | None, location: str, will_stop: bool) -> list[str]:
+def describe_plan(
+    plan: RestorePlan,
+    container: str | None,
+    location: str,
+    will_stop: bool,
+    running: bool = False,
+    will_start: bool = True,
+) -> list[str]:
     snapshot = plan.snapshot
     when = snapshot.time.astimezone().strftime("%Y-%m-%d %H:%M")
     lines = [f"Restoring snapshot {snapshot.short_id} of {snapshot.job or '?'} ({when}) from {location}:"]
@@ -180,7 +187,13 @@ def describe_plan(plan: RestorePlan, container: str | None, location: str, will_
             lines.append(f"  {item.shown(part)}  ->  {where}")
     if plan.in_place:
         if will_stop:
-            lines.append(f"  stop {container}, and start it again when the data is back")
+            lines.append(
+                f"  stop {container}, and start it again when the data is back"
+                if will_start
+                else f"  stop {container}, and leave it stopped when the data is back"
+            )
+        elif running and container:
+            lines.append(f"  {container} keeps running while the data is replaced")
         elif container:
             lines.append(f"  {container} isn't running")
         lines.append(
