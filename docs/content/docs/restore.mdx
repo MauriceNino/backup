@@ -6,14 +6,14 @@ description: Find a snapshot, browse its files and restore them, into a director
 Every backup is a restic snapshot. `backup snapshots` lists them, `backup files` browses one, and `backup restore` puts
 files back. All of them show and use the paths of the container that was backed up (`/var/www/uploads/...`), not the
 paths inside the backup container (`/sources/uploads/...`), and they all work through
-`docker compose exec backup backup ...`.
+`docker compose exec backup cli ...`.
 
 ## Finding a snapshot
 
 ```bash
-docker compose exec backup backup snapshots            # all jobs, all locations
-docker compose exec backup backup snapshots shop-app   # one job, in the locations it uses
-docker compose exec backup backup snapshots shop-app --location s3
+docker compose exec backup cli snapshots            # all jobs, all locations
+docker compose exec backup cli snapshots shop-app   # one job, in the locations it uses
+docker compose exec backup cli snapshots shop-app --location s3
 ```
 
 ```text
@@ -40,10 +40,10 @@ If nothing is old enough, the error tells you when the oldest snapshot is.
 ## Browsing a snapshot
 
 ```bash
-docker compose exec backup backup files shop-app                       # the latest, everything
-docker compose exec backup backup files shop-app 2026-11-29            # the state at the end of that day
-docker compose exec backup backup files shop-app latest /var/www/uploads/img
-docker compose exec backup backup diff shop-app e286b073 322e6f21     # what changed
+docker compose exec backup cli files shop-app                       # the latest, everything
+docker compose exec backup cli files shop-app 2026-11-29            # the state at the end of that day
+docker compose exec backup cli files shop-app latest /var/www/uploads/img
+docker compose exec backup cli diff shop-app e286b073 322e6f21     # what changed
 ```
 
 ```text
@@ -68,8 +68,8 @@ backup:
 ```
 
 ```bash
-docker compose exec backup backup restore shop-app                  # the latest snapshot, everything
-docker compose exec backup backup restore shop-app yesterday --path /var/www/uploads/img
+docker compose exec backup cli restore shop-app                  # the latest snapshot, everything
+docker compose exec backup cli restore shop-app yesterday --path /var/www/uploads/img
 ```
 
 The files land below the directory with the paths of the container: `./restore/var/www/uploads/img/...`. `--to DIR`
@@ -84,7 +84,7 @@ overwrite exist, it asks first, `--yes` answers for you (and is needed when ther
 `--in-place` replaces the data of the container itself:
 
 ```bash
-docker compose exec backup backup restore shop-app 2026-11-29 --in-place
+docker compose exec backup cli restore shop-app 2026-11-29 --in-place
 ```
 
 What happens:
@@ -143,9 +143,9 @@ container. Nothing else changes: it uses the same configuration, state and repos
 ### A whole container's data
 
 ```bash
-docker compose exec backup backup snapshots shop-app
-docker compose exec backup backup restore shop-app 2026-11-29 --dry-run
-docker compose exec backup backup restore shop-app 2026-11-29 --in-place   # or the one-off command it prints
+docker compose exec backup cli snapshots shop-app
+docker compose exec backup cli restore shop-app 2026-11-29 --dry-run
+docker compose exec backup cli restore shop-app 2026-11-29 --in-place   # or the one-off command it prints
 ```
 
 Or into a directory first and compare, then copy what you need.
@@ -153,8 +153,8 @@ Or into a directory first and compare, then copy what you need.
 ### One file or folder
 
 ```bash
-docker compose exec backup backup files shop-app latest /var/www/uploads/img
-docker compose exec backup backup restore shop-app "yesterday 04:00" --path /var/www/uploads/img/logo.png
+docker compose exec backup cli files shop-app latest /var/www/uploads/img
+docker compose exec backup cli restore shop-app "yesterday 04:00" --path /var/www/uploads/img/logo.png
 ```
 
 The file ends up in `./restore/var/www/uploads/img/logo.png`. To put it back into the running app, use `--in-place` with
@@ -163,8 +163,8 @@ the same `--path`: the container is stopped for a moment, the file is swapped an
 ### A database
 
 ```bash
-docker compose exec backup backup restore shop-db --dry-run
-docker compose exec backup backup restore shop-db "yesterday 04:00"
+docker compose exec backup cli restore shop-db --dry-run
+docker compose exec backup cli restore shop-db "yesterday 04:00"
 ```
 
 The dump is loaded into the running database, see [Database dumps](dumps#restoring-a-dump). SQLite databases are
@@ -176,8 +176,8 @@ Everything but `--in-place` works with the name of the job alone, because the sn
 where their data came from:
 
 ```bash
-docker compose exec backup backup snapshots              # all jobs that have snapshots, also removed ones
-docker compose exec backup backup restore shop-app --to /restore
+docker compose exec backup cli snapshots              # all jobs that have snapshots, also removed ones
+docker compose exec backup cli restore shop-app --to /restore
 ```
 
 If the job isn't there any more, the location is the first of `locations` in the job defaults (or the only location).
@@ -221,9 +221,9 @@ Retention is applied after each backup of a job, so the snapshots of a container
 backup runs for it any more. `backup forget-job` removes them:
 
 ```bash
-docker compose exec backup backup forget-job old-app --dry-run      # what would go
-docker compose exec backup backup forget-job old-app                # ask, then forget it in all locations
-docker compose exec backup backup forget-job --unseen-for 90        # every job that is gone and has no snapshot for 90 days
+docker compose exec backup cli forget-job old-app --dry-run      # what would go
+docker compose exec backup cli forget-job old-app                # ask, then forget it in all locations
+docker compose exec backup cli forget-job --unseen-for 90        # every job that is gone and has no snapshot for 90 days
 ```
 
 ```text
@@ -249,7 +249,7 @@ old-app  s3        12         2026-08-30 04:00
 ## Anything else: raw restic
 
 ```bash
-docker compose exec backup backup restic s3 snapshots
+docker compose exec backup cli restic s3 snapshots
 ```
 
 `backup restic LOCATION ARGS...` runs restic with the repository and credentials of that location. Snapshots keep the

@@ -110,7 +110,7 @@ a location, and [Configuration](configuration) explains how job defaults, locati
 
 ```bash
 docker compose up -d
-docker compose exec backup backup jobs
+docker compose exec backup cli jobs
 ```
 
 ```text
@@ -126,7 +126,7 @@ with the exact line to add to its `volumes:`, and a typo in a label is an error 
 The container runs the jobs on their schedules, and nothing runs right at startup. To try a job now:
 
 ```bash
-docker compose exec backup backup run shop-app
+docker compose exec backup cli run shop-app
 ```
 
 Every container that you want to back up needs its data mounted into the backup container, see

@@ -31,6 +31,7 @@ dev = [
 
 [project.scripts]
 backup = "backup.__main__:main"
+cli = "backup.__main__:main"
 
 # The version comes from the Git tag (vMAJOR.MINOR.PATCH). Without .git (the Docker build), set
 # SETUPTOOLS_SCM_PRETEND_VERSION instead.

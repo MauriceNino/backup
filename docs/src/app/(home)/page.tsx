@@ -57,12 +57,12 @@ secrets:
 volumes:
   uploads:`;
 
-const restoreSnippet = `$ docker compose exec backup backup snapshots shop-app
+const restoreSnippet = `$ docker compose exec backup cli snapshots shop-app
 ID        TIME              JOB       LOCATION  SIZE
 e286b073  2026-11-29 04:00  shop-app  local     1.2 GiB
 322e6f21  2026-11-30 04:00  shop-app  local     1.2 GiB
 
-$ docker compose exec backup backup restore shop-app "yesterday 04:00" --in-place`;
+$ docker compose exec backup cli restore shop-app "yesterday 04:00" --in-place`;
 
 const features: { icon: ReactNode; title: string; text: string; href: string }[] = [
   {

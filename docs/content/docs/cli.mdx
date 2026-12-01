@@ -3,11 +3,15 @@ title: CLI reference
 description: The backup command
 ---
 
-`backup` is the entrypoint of the image and the CLI. Use it in the running container:
+The image has one program with two names: `backup` is the entrypoint of the image, and `cli` is the same program under a
+short name for typing commands. Use `cli` in the running container:
 
 ```bash
-docker compose exec backup backup <command>
+docker compose exec backup cli <command>
 ```
+
+The first `backup` is the name of your Compose service, so use yours if it is called something else. The headings on
+this page name the commands: `backup jobs` is `cli jobs`.
 
 ## backup jobs
 
@@ -71,8 +75,8 @@ without any arguments.
 ## backup run
 
 ```bash
-backup run JOB [JOB...] [--location NAME]
-backup run --all [--location NAME]
+cli run JOB [JOB...] [--location NAME]
+cli run --all [--location NAME]
 ```
 
 Runs jobs now, one after the other, and prints the result of each: `shop-db: success, snapshot 0a9c9aa0, 0.2 MiB added`.
@@ -90,10 +94,10 @@ that, but the hooks of the two runs overlap, so wait for the scheduled one to fi
 Listing and restoring has its own page: [Listing and restoring](restore).
 
 ```bash
-backup snapshots [JOB] [--location NAME]
-backup files JOB [SNAPSHOT] [PATH] [--location NAME]
-backup diff JOB SNAPSHOT1 SNAPSHOT2 [--location NAME]
-backup restore JOB [SNAPSHOT] [--location NAME] [--path PATH...] [--to DIR | --in-place] [--yes] [--dry-run] [--no-keep]
+cli snapshots [JOB] [--location NAME]
+cli files JOB [SNAPSHOT] [PATH] [--location NAME]
+cli diff JOB SNAPSHOT1 SNAPSHOT2 [--location NAME]
+cli restore JOB [SNAPSHOT] [--location NAME] [--path PATH...] [--to DIR | --in-place] [--yes] [--dry-run] [--no-keep]
 ```
 
 They read the primary location of the job, or the one named by `--location`. They work without Docker access, if the
@@ -102,8 +106,8 @@ location is named or the job defaults say which one it is.
 ## backup forget-job
 
 ```bash
-backup forget-job JOB [JOB...] [--location NAME] [--prune] [--dry-run] [--yes]
-backup forget-job --unseen-for DAYS [--location NAME] [--prune] [--dry-run] [--yes]
+cli forget-job JOB [JOB...] [--location NAME] [--prune] [--dry-run] [--yes]
+cli forget-job --unseen-for DAYS [--location NAME] [--prune] [--dry-run] [--yes]
 ```
 
 Removes every snapshot of a job from the repositories. Retention only ever looks at jobs that still run, so the
@@ -121,7 +125,7 @@ snapshots leaves the repository with the next [prune](schedules#prune-and-check)
 ## backup restic
 
 ```bash
-backup restic LOCATION -- ARGS...
+cli restic LOCATION -- ARGS...
 ```
 
 Runs restic with the repository and credentials of a location, for anything the other commands don't do. The exit code
@@ -130,7 +134,7 @@ is restic's.
 ## backup check
 
 ```bash
-backup check [--location NAME]
+cli check [--location NAME]
 ```
 
 Checks the repositories of all locations, or of one, with the `check_read_data_subset` of each. It waits for jobs that

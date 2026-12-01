@@ -65,8 +65,8 @@ anything in the container.
 ## Restoring a dump
 
 ```bash
-docker compose exec backup backup restore shop-db --dry-run
-docker compose exec backup backup restore shop-db yesterday
+docker compose exec backup cli restore shop-db --dry-run
+docker compose exec backup cli restore shop-db yesterday
 ```
 
 The dump is piped into the restore command in the running container, after a confirmation. It is **loaded into the
