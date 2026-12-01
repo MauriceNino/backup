@@ -17,6 +17,7 @@ from backup.docker.client import ContainerActionError
 from backup.dump import restore_shell
 from backup.forget import ForgetEntry, ForgetError, plan_forget
 from backup.jobs import Job
+from backup.logs import BOLD, CYAN, DIM, GREEN, MAGENTA, RED, YELLOW, Style, detect_output_style
 from backup.restic import Repository, ResticError, run_raw, stream_file
 from backup.restore import (
     KEPT_PREFIX,
@@ -43,7 +44,26 @@ def _out(text: str) -> None:
 
 
 def _err(text: str) -> None:
-    sys.stderr.write(text)
+    """An error: red with an icon on a terminal, as it is otherwise."""
+    style = detect_output_style(sys.stderr)
+    sys.stderr.write(style.mark("error", text.rstrip("\n")) + "\n" if style.color else text)
+
+
+def _style() -> Style:
+    return detect_output_style(sys.stdout)
+
+
+def _say(kind: str, text: str) -> None:
+    """A line about what is happening: `✓ Restored ...` on a terminal."""
+    _out(_style().mark(kind, text) + "\n")
+
+
+def _bold(text: str) -> str:
+    return _style().paint(text, BOLD)
+
+
+def _dim(text: str) -> str:
+    return _style().paint(text, DIM)
 
 
 def human_size(size: int | None) -> str:
@@ -138,11 +158,17 @@ def cmd_snapshots(config: GlobalConfig, discovery: Discovery, job_name: str | No
             _err(f"{name}: {error}\n")
             failed = True
     if not rows and not failed:
-        _out(f"No snapshots{' of ' + job_name if job_name else ''}.\n")
+        _out(_dim(f"No snapshots{' of ' + job_name if job_name else ''}.") + "\n")
         return 0
     from backup.render import table
 
-    _out("\n".join(table([("ID", "TIME", "JOB", "LOCATION", "SIZE"), *(r for _, r in sorted(rows))])) + "\n")
+    lines = table(
+        [("ID", "TIME", "JOB", "LOCATION", "SIZE"), *(r for _, r in sorted(rows))],
+        style=_style(),
+        header=True,
+        columns=((YELLOW,), (), (BOLD,), (CYAN,), (DIM,)),
+    )
+    _out("\n".join(lines) + "\n")
     return 1 if failed else 0
 
 
@@ -151,7 +177,11 @@ def _format_node(node: Mapping[str, object], shown: str) -> str:
     size = node.get("size")
     mtime = node.get("mtime")
     stamp = _when(datetime.fromisoformat(str(mtime))) if mtime else "-"
-    return f"{permissions:<11} {size if isinstance(size, int) else '':>10} {stamp}  {shown}"
+    style = _style()
+    is_dir = node.get("type") == "dir"
+    path = style.paint(shown, BOLD, CYAN) if is_dir else shown
+    meta = f"{permissions:<11} {size if isinstance(size, int) else '':>10} {stamp}"
+    return f"{style.paint(meta, DIM)}  {path}"
 
 
 def cmd_files(
@@ -168,7 +198,10 @@ def cmd_files(
             node_type=lambda folder: repo.node_type(snapshot.id, folder),
             directory="",
         )
-        _out(f"Snapshot {snapshot.short_id} of {job_name} ({_when(snapshot.time)}) in {name}\n")
+        _out(
+            f"{_bold(f'Snapshot {snapshot.short_id}')} of {_bold(job_name)} "
+            f"{_dim(f'({_when(snapshot.time)})')} in {_style().paint(name, CYAN)}\n"
+        )
         for item in plan.items:
             for part in item.parts:
                 for node in repo.ls(snapshot.id, item.folder, part):
@@ -205,16 +238,24 @@ def cmd_diff(
                 return target.rstrip("/") + path[len(local.rstrip("/")) :]
         return path
 
-    _out(f"Comparing {one.short_id} ({_when(one.time)}) with {two.short_id} ({_when(two.time)}) of {job_name}\n")
+    style = _style()
+    _out(
+        f"Comparing {_bold(one.short_id)} {_dim(f'({_when(one.time)})')} with {_bold(two.short_id)} "
+        f"{_dim(f'({_when(two.time)})')} of {_bold(job_name)}\n"
+    )
+    modifier_codes = {"+": (GREEN,), "-": (RED,), "M": (YELLOW,), "T": (MAGENTA,), "U": (DIM,), "?": (DIM,)}
     try:
         for message in repo.diff(one.id, two.id):
             if message.get("message_type") == "change":
-                _out(f"{message.get('modifier', '?'):<2} {shown(str(message.get('path', '')))}\n")
+                modifier = str(message.get("modifier", "?"))
+                codes = modifier_codes.get(modifier[:1], ())
+                _out(f"{style.paint(f'{modifier:<2}', BOLD, *codes)} {shown(str(message.get('path', '')))}\n")
             elif message.get("message_type") == "statistics":
                 added, removed = _counts(message.get("added")), _counts(message.get("removed"))
                 _out(
-                    f"\n{message.get('changed_files', 0)} files changed, {added[0]} added ({human_size(added[1])}), "
-                    f"{removed[0]} removed ({human_size(removed[1])})\n"
+                    f"\n{style.paint(str(message.get('changed_files', 0)), BOLD)} files changed, "
+                    f"{style.paint(f'{added[0]} added ({human_size(added[1])})', GREEN)}, "
+                    f"{style.paint(f'{removed[0]} removed ({human_size(removed[1])})', RED)}\n"
                 )
     except ResticError as error:
         raise CommandFailedError(str(error)) from None
@@ -265,7 +306,7 @@ def cmd_forget_job(
     except ForgetError as error:
         raise CommandFailedError(str(error)) from None
     if not entries:
-        _out(f"No job to remove: none is gone for {unseen_for} days or more.\n")
+        _out(_dim(f"No job to remove: none is gone for {unseen_for} days or more.") + "\n")
         return 0
     from backup.render import table
 
@@ -273,11 +314,11 @@ def cmd_forget_job(
         ("JOB", "LOCATION", "SNAPSHOTS", "NEWEST"),
         *((e.job, e.location, str(len(e.snapshots)), _when(e.newest)) for e in entries),
     ]
-    _out("\n".join(table(rows)) + "\n")
+    _out("\n".join(table(rows, style=_style(), header=True, columns=((BOLD,), (CYAN,), (RED,), (DIM,)))) + "\n")
     if existing is None and names:
-        _out(f"Docker can't be reached ({discovery.error}), so it wasn't checked that these jobs are gone.\n")
+        _say("warning", f"Docker can't be reached ({discovery.error}), so it wasn't checked that these jobs are gone.")
     if dry_run:
-        _out("Dry run, nothing was changed.\n")
+        _say("info", "Dry run, nothing was changed.")
         return 0
     total = sum(len(e.snapshots) for e in entries)
     later = "" if prune else " Their data is removed from the repositories by the next prune."
@@ -295,12 +336,12 @@ def _forget_entries(entries: Sequence[ForgetEntry], repos: Mapping[str, Reposito
             _err(f"{entry.job} in {entry.location}: {error}\n")
             failed = True
             continue
-        _out(f"Forgot {len(entry.snapshots)} snapshots of {entry.job} in {entry.location}\n")
+        _say("ok", f"Forgot {len(entry.snapshots)} snapshots of {entry.job} in {entry.location}")
         if entry.location not in touched:
             touched.append(entry.location)
     if prune:
         for name in touched:
-            _out(f"Pruning {name}, which can take a while\n")
+            _say("info", f"Pruning {name}, which can take a while")
             try:
                 repos[name].prune()
             except ResticError as error:
@@ -401,7 +442,8 @@ def _confirm(question: str, yes: bool) -> None:
         raise CommandFailedError(
             f"{question}\nThis needs a confirmation, and there is no terminal to ask on. Use --yes."
         )
-    answer = input(f"{question}\nContinue? [y/N] ")
+    style = _style()
+    answer = input(f"{style.mark('warning', question)}\n{style.paint('Continue? [y/N]', BOLD)} ")
     if answer.strip().lower() not in ("y", "yes"):
         raise CommandFailedError("Cancelled, nothing was changed.")
 
@@ -445,15 +487,15 @@ def cmd_restore(config: GlobalConfig, discovery: Discovery, args: RestoreArgumen
         raise CommandFailedError(str(error)) from None
 
     stop = bool(args.in_place and job and job.target and job.target.running)
-    for line in describe_plan(plan, target_name, name, stop):
-        _out(line + "\n")
+    for number, line in enumerate(describe_plan(plan, target_name, name, stop)):
+        _out((_bold(line) if number == 0 else line.replace("  ->  ", _dim("  ->  "))) + "\n")
     if args.in_place:
         # Also for a dry run: it should say what the real thing would do, and that includes failing here
         blocker = _read_only_problem(plan, args, discovery)
         if blocker:
             raise CommandFailedError(blocker)
     if args.dry_run:
-        _out("Dry run, nothing was changed.\n")
+        _say("info", "Dry run, nothing was changed.")
         return 0
 
     if args.in_place:
@@ -473,7 +515,7 @@ def cmd_restore(config: GlobalConfig, discovery: Discovery, args: RestoreArgumen
     def progress(fraction: float) -> None:
         if time.monotonic() - last[0] >= 10:
             last[0] = time.monotonic()
-            _err(f"  {fraction * 100:.0f}%\n")
+            sys.stderr.write(detect_output_style(sys.stderr).paint(f"  {fraction * 100:.0f}%", DIM) + "\n")
 
     def restore(snapshot_id: str, folder: str, target: str, includes: Sequence[str]) -> int:
         return repo.restore(snapshot_id, folder, target, includes, progress)
@@ -501,13 +543,13 @@ def _perform(
             if stop:
                 assert discovery.source is not None
                 assert container is not None
-                _out(f"Stopping {container}\n")
+                _say("info", f"Stopping {container}")
                 group = stop_containers(discovery.source, store, key, [container])
             touched = True
             files = restore_in_place(plan, restore)
             if group is not None:
                 assert discovery.source is not None
-                _out(f"Starting {container}\n")
+                _say("info", f"Starting {container}")
                 report = start_containers(discovery.source, store, group)
                 for problem in (*report.errors, *report.warnings):
                     _err(f"{problem}\n")
@@ -529,10 +571,10 @@ def _perform(
                     f"\n{container} is stopped and was left that way. Start it again with: docker start {container}"
                 )
         raise CommandFailedError(message) from None
-    _out(f"Restored {files} files and folders in {time.monotonic() - started:.0f}s.\n")
+    _say("ok", f"Restored {files} files and folders in {time.monotonic() - started:.0f}s.")
     if plan.in_place and plan.keep:
         marker = ".before-restore-" + plan.stamp
-        _out(f"What was there before is in the folders and files called {marker}. Remove them when done.\n")
+        _say("info", f"What was there before is in the folders and files called {marker}. Remove them when done.")
     return 0
 
 
@@ -572,10 +614,13 @@ def _restore_dump(
         raise CommandFailedError(f"{job.target.name} isn't running, so the dump can't be restored into it.")
     assert discovery.source is not None
     when = snapshot.time.astimezone().strftime("%Y-%m-%d %H:%M")
-    _out(f"Restoring the {kind} dump of snapshot {snapshot.short_id} of {args.job} ({when}) from {location}:\n")
-    _out(f"  {snapshot.paths[0]}  ->  the restore command in {job.target.name}\n")
+    _out(
+        _bold(f"Restoring the {kind} dump of snapshot {snapshot.short_id} of {args.job} ({when}) from {location}:")
+        + "\n"
+    )
+    _out(f"  {snapshot.paths[0]}{_dim('  ->  ')}the restore command in {job.target.name}\n")
     if args.dry_run:
-        _out("Dry run, nothing was changed.\n")
+        _say("info", "Dry run, nothing was changed.")
         return 0
     _confirm(
         f"This feeds the dump into the running database of {job.target.name}. Databases and tables in the dump are "
@@ -587,10 +632,15 @@ def _restore_dump(
     result = discovery.source.exec_stdin(job.target.name, ["sh", "-c", command], chunks, user=None)
     output = result.output.strip()
     if output:
-        _out("Output of the restore command:\n" + "\n".join(f"  {line}" for line in output.splitlines()[-20:]) + "\n")
+        _out(
+            _bold("Output of the restore command:")
+            + "\n"
+            + _dim("\n".join(f"  {line}" for line in output.splitlines()[-20:]))
+            + "\n"
+        )
     if not result.ok:
         raise CommandFailedError(f"The restore failed: {result.describe(timedelta(0))}")
-    _out(f"Restored the dump in {time.monotonic() - started:.0f}s.\n")
+    _say("ok", f"Restored the dump in {time.monotonic() - started:.0f}s.")
     return 0
 
 

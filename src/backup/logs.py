@@ -15,7 +15,12 @@ DIM = "\033[2m"
 RED = "\033[31m"
 GREEN = "\033[32m"
 YELLOW = "\033[33m"
+BLUE = "\033[34m"
+MAGENTA = "\033[35m"
 CYAN = "\033[36m"
+
+# The color of each kind of line, see `Style.icon`
+KIND_CODES = {"ok": (GREEN,), "info": (CYAN,), "warning": (YELLOW,), "error": (RED,)}
 
 _JOB_PREFIX = re.compile(r"^\[([^\]]+)\](?: |(?=\n))")
 
@@ -47,6 +52,12 @@ class Style:
         }
         return icons[kind][0 if self.unicode else 1]
 
+    def mark(self, kind: str, text: str) -> str:
+        """`✓ text` in the color of the kind. Without color the text stays as it is, so pipes see no icons."""
+        if not self.color:
+            return text
+        return f"{self.paint(self.icon(kind), BOLD, *KIND_CODES[kind])} {self.paint(text, *KIND_CODES[kind])}"
+
 
 def detect_style(stream: TextIO, env: Mapping[str, str] | None = None) -> Style:
     """Color is on by default, as the output is mostly read through `docker logs`, which shows it. `NO_COLOR` and
@@ -55,6 +66,21 @@ def detect_style(stream: TextIO, env: Mapping[str, str] | None = None) -> Style:
     color = not env.get("NO_COLOR") and env.get("TERM") != "dumb"
     encoding = (getattr(stream, "encoding", None) or "").lower().replace("-", "")
     return Style(color=color, unicode=encoding == "utf8")
+
+
+def detect_output_style(stream: TextIO, env: Mapping[str, str] | None = None) -> Style:
+    """The style of what the commands print, such as `backup jobs`. Unlike the log, this is often piped, so color is on
+    for a terminal only. `NO_COLOR` and `TERM=dumb` turn it off, `FORCE_COLOR` turns it on."""
+    env = os.environ if env is None else env
+    base = detect_style(stream, env)
+    if env.get("NO_COLOR") or env.get("TERM") == "dumb":
+        color = False
+    elif env.get("FORCE_COLOR") not in (None, "", "0"):
+        color = True
+    else:
+        isatty = getattr(stream, "isatty", None)
+        color = bool(isatty and isatty())
+    return Style(color=color, unicode=base.unicode)
 
 
 HEADING_WIDTH = 64

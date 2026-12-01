@@ -22,7 +22,7 @@ from backup.docker.client import DockerSource, DockerUnavailableError
 from backup.errors import ConfigProblems
 from backup.healthcheck import problems as health_problems
 from backup.jobs import Job
-from backup.logs import setup_logging
+from backup.logs import BOLD, DIM, KIND_CODES, Style, detect_output_style, setup_logging
 from backup.notify import Reporter, make_reporter
 from backup.render import render_banner, render_config, render_jobs
 from backup.run import JobRunner, RunOutcome
@@ -56,7 +56,13 @@ def _out(text: str) -> None:
 
 
 def _err(text: str) -> None:
-    sys.stderr.write(text)
+    """An error: red with an icon on a terminal, as it is otherwise."""
+    style = detect_output_style(sys.stderr)
+    sys.stderr.write(style.mark("error", text.rstrip("\n")) + "\n" if style.color else text)
+
+
+def _out_style() -> Style:
+    return detect_output_style(sys.stdout)
 
 
 def discover(config: GlobalConfig, env: Mapping[str, str]) -> tuple[list[Job] | None, str | None]:
@@ -84,7 +90,7 @@ def cmd_config(env: Mapping[str, str]) -> int:
     if config is None:
         return 1
     jobs, docker_error = discover(config, env)
-    _out(render_config(config, jobs, docker_error))
+    _out(render_config(config, jobs, docker_error, _out_style()))
     return 1 if jobs is None or any(job.problems for job in jobs) else 0
 
 
@@ -96,15 +102,24 @@ def cmd_jobs(env: Mapping[str, str]) -> int:
     if jobs is None:
         _err(f"Can't reach Docker: {docker_error}\n")
         return 1
-    _out(render_jobs(jobs, datetime.now().astimezone(), StateStore(config.state_dir.value).all()))
+    _out(render_jobs(jobs, datetime.now().astimezone(), StateStore(config.state_dir.value).all(), _out_style()))
     return 1 if any(job.problems for job in jobs) else 0
 
 
-def _describe(outcome: RunOutcome) -> str:
+def _describe(outcome: RunOutcome, style: Style | None = None) -> str:
+    style = style or Style()
     snapshot = f", snapshot {outcome.snapshot_id[:8]}" if outcome.snapshot_id else ""
     added = f", {outcome.data_added / 1024 / 1024:.1f} MiB added" if outcome.data_added is not None else ""
     error = f": {outcome.error}" if outcome.error else ""
-    return f"{outcome.job}: {outcome.result}{snapshot}{added}{error}"
+    if not style.color:
+        return f"{outcome.job}: {outcome.result}{snapshot}{added}{error}"
+    kind = {"success": "ok", "warning": "warning", "failure": "error"}.get(outcome.result, "info")
+    codes = KIND_CODES[kind]
+    return (
+        f"{style.paint(style.icon(kind), BOLD, *codes)} {style.paint(outcome.job, BOLD)}: "
+        f"{style.paint(outcome.result, *codes)}{style.paint(snapshot + added, DIM)}"
+        f"{style.paint(error, *codes)}"
+    )
 
 
 def _reporter(config: GlobalConfig) -> Reporter:
@@ -229,7 +244,7 @@ def cmd_run(env: Mapping[str, str], names: Sequence[str], everything: bool, loca
     failed = bool(mistakes)
     for job in selected:
         outcome = runner.run(job, only=location)
-        _out(_describe(outcome) + "\n")
+        _out(_describe(outcome, _out_style()) + "\n")
         failed = failed or outcome.result == "failure"
     source.close()
     return 1 if failed else 0
@@ -254,7 +269,11 @@ def cmd_check(env: Mapping[str, str], location: str | None) -> int:
     failed = False
     for name in [location] if location else list(config.locations):
         outcome = runner.maintain("check", name)
-        _out(f"{name}: {'ok' if outcome.result == 'success' else outcome.error}\n")
+        style = _out_style()
+        if outcome.result == "success":
+            _out(style.mark("ok", f"{name}: ok") + "\n")
+        else:
+            _out(style.mark("error", f"{name}: {outcome.error}") + "\n")
         failed = failed or outcome.result == "failure"
     return 1 if failed else 0
 
@@ -273,7 +292,7 @@ def cmd_healthcheck(env: Mapping[str, str]) -> int:
     for problem in found:
         _err(problem + "\n")
     if not found:
-        _out("healthy\n")
+        _out(_out_style().mark("ok", "healthy") + "\n")
     return 1 if found else 0
 
 

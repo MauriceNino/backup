@@ -1,7 +1,7 @@
 """Text output of `backup config` and `backup jobs`. Secrets are masked here, nothing else prints them."""
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from typing import cast
 
@@ -10,7 +10,7 @@ from backup.config.model import GlobalConfig, LocationConfig
 from backup.config.resolve import JobSettings
 from backup.config.types import Schedule
 from backup.jobs import Job
-from backup.logs import BOLD, CYAN, DIM, Style
+from backup.logs import BOLD, CYAN, DIM, GREEN, RED, YELLOW, Style
 from backup.state import JobState
 
 MASK = "****"
@@ -28,15 +28,47 @@ def mask_url(url: str) -> str:
     return f"{scheme}://{MASK}" if sep else MASK
 
 
-def table(rows: Sequence[tuple[str, ...]], indent: int = 0, gap: int = 2) -> list[str]:
+def table(
+    rows: Sequence[tuple[str, ...]],
+    indent: int = 0,
+    gap: int = 2,
+    style: Style | None = None,
+    columns: Sequence[Sequence[str]] = (),
+    header: bool = False,
+    cell_codes: Callable[[int, str], Sequence[str]] | None = None,
+) -> list[str]:
+    """Rows as aligned lines. With a style that has color: `columns` has the codes of each column, `cell_codes(column,
+    text)` can override them per cell, and `header` marks the first row as the column titles."""
     if not rows:
         return []
+    style = style or Style()
     widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
     lines: list[str] = []
-    for row in rows:
-        cells = [cell.ljust(widths[i]) for i, cell in enumerate(row[:-1])] + [row[-1]]
+    for number, row in enumerate(rows):
+        cells: list[str] = []
+        for i, cell in enumerate(row):
+            text = cell.ljust(widths[i]) if i < len(row) - 1 else cell
+            if header and number == 0:
+                codes: Sequence[str] = (BOLD, DIM)
+            elif cell_codes is not None and (found := cell_codes(i, cell)):
+                codes = found
+            else:
+                codes = columns[i] if i < len(columns) else ()
+            cells.append(style.paint(text, *codes))
         lines.append(" " * indent + (" " * gap).join(cells).rstrip())
     return lines
+
+
+def _heading(style: Style, title: str) -> str:
+    return style.paint(title, BOLD, CYAN)
+
+
+def _none(style: Style, indent: int = 2) -> str:
+    return " " * indent + style.paint("none", DIM)
+
+
+# The columns of the rows of the configuration: the name, the value, where it is from
+_SETTING_COLUMNS = ((), (), (DIM,))
 
 
 def _row(label: str, value: Value[object], text: str | None = None) -> tuple[str, str, str]:
@@ -83,10 +115,15 @@ def _default_text(base: str, value: Value[object]) -> str:
     return str(raw)
 
 
-def render_global(config: GlobalConfig) -> str:
-    lines = [f"Configuration file: {config.config_file or 'none'}", ""]
-    lines += ["Settings"]
-    lines += table(
+def render_global(config: GlobalConfig, style: Style | None = None) -> str:
+    style = style or Style()
+
+    def grid(rows: Sequence[tuple[str, ...]], indent: int) -> list[str]:
+        return table(rows, indent=indent, style=style, columns=_SETTING_COLUMNS)
+
+    lines = [f"{style.paint('Configuration file:', DIM)} {config.config_file or 'none'}", ""]
+    lines += [_heading(style, "Settings")]
+    lines += grid(
         [
             _row("concurrency", config.concurrency),
             _row("include_stopped", config.include_stopped, str(config.include_stopped.value).lower()),
@@ -99,16 +136,16 @@ def render_global(config: GlobalConfig) -> str:
             ),
             _row("notifications.on", config.notify_on, _list(config.notify_on.value)),
         ],
-        indent=2,
+        2,
     )
-    lines += ["", "Job defaults"]
+    lines += ["", _heading(style, "Job defaults")]
     defaults = [_row(str(ref), value, _default_text(ref.base, value)) for ref, value in config.defaults.values.items()]
-    lines += table(defaults, indent=2) or ["  none"]
-    lines += ["", "Locations"]
+    lines += grid(defaults, 2) or [_none(style)]
+    lines += ["", _heading(style, "Locations")]
     for location in config.locations.values():
-        lines += [f"  {location.name}", *table(_location_rows(location), indent=4)]
+        lines += [f"  {style.paint(location.name, BOLD)}", *grid(_location_rows(location), 4)]
     if not config.locations:
-        lines += ["  none"]
+        lines += [_none(style)]
     return "\n".join(lines) + "\n"
 
 
@@ -153,35 +190,47 @@ def _first_line(value: Value[str] | None) -> str | None:
     return lines[0] + (f"  (+{len(lines) - 1} more lines)" if len(lines) > 1 else "") if lines else "-"
 
 
-def render_job(job: Job) -> str:
-    header = f"  {job.name}  [{job.origin}" + (f", container {job.target.name}" if job.target else "") + "]"
-    lines = [header]
+def render_job(job: Job, style: Style | None = None) -> str:
+    style = style or Style()
+    origin = f"[{job.origin}" + (f", container {job.target.name}" if job.target else "") + "]"
+    lines = [f"  {style.paint(job.name, BOLD)}  {style.paint(origin, DIM)}"]
     if job.settings:
-        lines += table(_job_rows(job.settings), indent=4)
+        lines += table(_job_rows(job.settings), indent=4, style=style, columns=_SETTING_COLUMNS)
         if job.mounts and job.mounts.sources:
-            lines.append("    data")
+            lines.append("    " + style.paint("data", BOLD))
             lines += table(
                 [
                     (s.target_path, f"-> {s.local_path}", "(writable)" if s.writable else "(read-only)")
                     for s in job.mounts.sources
                 ],
                 indent=6,
+                style=style,
+                columns=((), (), (DIM,)),
+                cell_codes=lambda i, text: (YELLOW,) if i == 2 and text == "(writable)" else (),
             )
-    lines += [f"    PROBLEM {problem}" for problem in job.problems]
+    lines += [f"    {_problem(style, f'PROBLEM {problem}')}" for problem in job.problems]
     return "\n".join(lines) + "\n"
 
 
-def render_config(config: GlobalConfig, jobs: Sequence[Job] | None, docker_error: str | None) -> str:
-    text = render_global(config)
-    text += "\nJobs\n"
+def _problem(style: Style, text: str) -> str:
+    return style.paint(f"{style.icon('error')} {text}" if style.color else text, RED)
+
+
+def render_config(
+    config: GlobalConfig, jobs: Sequence[Job] | None, docker_error: str | None, style: Style | None = None
+) -> str:
+    style = style or Style()
+    text = render_global(config, style)
+    text += f"\n{_heading(style, 'Jobs')}\n"
     if jobs is None:
-        text += f"  not shown, can't reach Docker: {docker_error}\n"
+        text += "  " + style.paint(f"not shown, can't reach Docker: {docker_error}", YELLOW) + "\n"
     elif not jobs:
-        text += "  none: no container has backup.enable=true and BACKUP_JOBS has no entry\n"
+        text += "  " + style.paint("none: no container has backup.enable=true and BACKUP_JOBS has no entry", DIM) + "\n"
     else:
-        text += "\n".join(render_job(job) for job in jobs)
+        text += "\n".join(render_job(job, style) for job in jobs)
     for warning in config.warnings:
-        text += f"\nWARNING {warning}"
+        text += "\n" + style.paint(f"{style.icon('warning')} " if style.color else "", YELLOW)
+        text += style.paint(f"WARNING {warning}", YELLOW)
     return text.rstrip("\n") + "\n"
 
 
@@ -220,16 +269,35 @@ def next_run_text(schedule: Schedule, now: datetime) -> str:
     return schedule.next_after(now).strftime("%Y-%m-%d %H:%M")
 
 
-def last_run_text(state: JobState | None) -> str:
+def last_run_text(state: JobState | None, style: Style | None = None) -> str:
+    """`ok 2026-11-30 04:00`, with an icon in front when the style has color."""
     if state is None or state.last_finished is None or state.last_result is None:
         return "never"
     label = {"success": "ok", "warning": "warning", "failure": "FAILED"}.get(state.last_result, state.last_result)
-    return f"{label} {datetime.fromisoformat(state.last_finished).astimezone().strftime('%Y-%m-%d %H:%M')}"
+    text = f"{label} {datetime.fromisoformat(state.last_finished).astimezone().strftime('%Y-%m-%d %H:%M')}"
+    if style is not None and style.color:
+        kind = {"success": "ok", "warning": "warning", "failure": "error"}.get(state.last_result, "info")
+        return f"{style.icon(kind)} {text}"
+    return text
 
 
-def render_jobs(jobs: Sequence[Job], now: datetime, states: Mapping[str, JobState] | None = None) -> str:
+def _jobs_codes(column: int, text: str) -> Sequence[str]:
+    """The colors of single cells of the jobs table: the result of the last run, problems."""
+    if column == 5:
+        for marker, codes in (("FAILED", (RED,)), ("warning", (YELLOW,)), (" ok ", (GREEN,)), ("never", (DIM,))):
+            if marker in f" {text} " or text == marker:
+                return codes
+    if text.startswith("PROBLEM") or text.endswith(" !"):
+        return (RED,)
+    return ()
+
+
+def render_jobs(
+    jobs: Sequence[Job], now: datetime, states: Mapping[str, JobState] | None = None, style: Style | None = None
+) -> str:
+    style = style or Style()
     if not jobs:
-        return "No jobs: no container has backup.enable=true and BACKUP_JOBS has no entry.\n"
+        return style.paint("No jobs: no container has backup.enable=true and BACKUP_JOBS has no entry.", DIM) + "\n"
     states = states or {}
     rows: list[tuple[str, ...]] = [("JOB", "CONTAINER", "WHAT", "SCHEDULE", "NEXT RUN", "LAST RUN", "LOCATIONS")]
     for job in sorted(jobs, key=lambda j: j.name):
@@ -248,12 +316,20 @@ def render_jobs(jobs: Sequence[Job], now: datetime, states: Mapping[str, JobStat
                 what,
                 str(s.schedule.value),
                 next_run_text(s.schedule.value, now),
-                last_run_text(states.get(job.name)),
+                last_run_text(states.get(job.name), style),
                 locations + (" !" if job.problems else ""),
             )
         )
-    lines = table(rows)
+    lines = table(
+        rows,
+        style=style,
+        header=True,
+        columns=((BOLD,), (), (), (CYAN,), (DIM,), (), ()),
+        cell_codes=_jobs_codes,
+    )
     broken = [job for job in jobs if job.problems]
     for job in broken:
-        lines += ["", f"{job.name}:"] + [f"  {problem}" for problem in job.problems]
+        lines += ["", style.paint(f"{job.name}:", BOLD)] + [
+            f"  {style.paint(problem, RED)}" for problem in job.problems
+        ]
     return "\n".join(lines) + "\n"
