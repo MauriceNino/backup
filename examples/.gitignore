@@ -5,3 +5,6 @@
 !**/data/
 !**/data/*/
 !**/data/*/.gitkeep
+# The folder you edit by hand in manual-backrest
+manual-backrest/files/*
+!manual-backrest/files/.gitkeep

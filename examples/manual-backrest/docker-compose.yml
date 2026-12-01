@@ -1,0 +1,111 @@
+# Manual backups of a local folder, with Backrest to browse them. Put files into ./files, change them, and run
+#   docker compose exec backup cli run manual-backrest-files
+# for a new snapshot. The repository is a named volume. Backrest at http://localhost:9898 has no login and the
+# repository is already added, so it shows the snapshots and downloads restores from them. The job only has a yearly
+# schedule, so in practice it runs when you tell it to.
+name: manual-backrest
+
+services:
+  files:
+    # Stands in for the app that owns the folder. It only has to exist, so the backup container has something to read
+    # the mounts and labels from.
+    image: alpine:3
+    command: sleep infinity
+    volumes:
+      - ./files:/data
+    labels:
+      backup.enable: 'true'
+      backup.schedule: '@yearly'
+      # Only there to keep the empty folder in git
+      backup.exclude: .gitkeep
+
+  backup:
+    # Builds the image from this checkout. Production deployments must replace build with
+    # image: ghcr.io/mauricenino/backup:latest
+    build: ../..
+    environment:
+      DOCKER_HOST: tcp://socket-proxy:2375
+      # Example only: production deployments must replace change-me with a strong secret (openssl rand -base64 32).
+      BACKUP_LOCATIONS: |
+        local:
+          repository: /repos/local
+          password: change-me
+          retention:
+            last: 20
+    volumes:
+      - ./files:/sources/files:ro
+      # The local repository. Better put it on a different disk than the data, see "Local directory" in the docs
+      - backup-local:/repos/local
+      - backup-state:/state
+    networks:
+      - default
+      - docker-socket
+
+  # A web UI for the repository, set up from the config below, so there is nothing to enter: no login, and the repository
+  # is already added. Only use it to browse and restore: the backup container does the backups, pruning and retention,
+  # and a second scheduler on the same repository would fight with it.
+  backrest:
+    image: garethgeorge/backrest:latest
+    # Backrest rewrites its config, so the seed is copied into the config volume on the first start and left alone after.
+    entrypoint:
+      - sh
+      - -c
+      - '[ -f /config/config.json ] || cp /seed/config.json /config/config.json; exec /sbin/tini -- /docker-entrypoint /backrest'
+    ports:
+      - 127.0.0.1:9898:9898
+    environment:
+      BACKREST_PORT: 0.0.0.0:9898
+    configs:
+      - source: backrest
+        target: /seed/config.json
+    volumes:
+      # Read-write, because restic writes lock files even to read
+      - backup-local:/repos/local
+      - backrest-config:/config
+      - backrest-data:/data
+      - backrest-cache:/cache
+
+  socket-proxy:
+    image: wollomatic/socket-proxy:1
+    group_add:
+      # Group ID of the Docker socket. Set it once with: export MAURICENINO_BACKUP_DOCKER_GID=$(stat -c %g /var/run/docker.sock)
+      - '${MAURICENINO_BACKUP_DOCKER_GID:-954}'
+    command:
+      - '-allowfrom=backup'
+      - '-listenip=0.0.0.0'
+      - '-allowGET=^(/v[0-9.]+)?/(version|containers/json|containers/[a-zA-Z0-9_.-]+/json|events|exec/[a-f0-9]+/json)$$'
+      - '-allowPOST=^(/v[0-9.]+)?/(containers/[a-zA-Z0-9_.-]+/(exec|stop|start)|exec/[a-f0-9]+/start)$$'
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - docker-socket
+
+configs:
+  backrest:
+    content: |
+      {
+        "modno": 1,
+        "version": 4,
+        "instance": "manual-backrest",
+        "auth": { "disabled": true },
+        "repos": [
+          {
+            "id": "local",
+            "uri": "/repos/local",
+            "password": "change-me",
+            "autoUnlock": true,
+            "autoInitialize": true
+          }
+        ]
+      }
+
+volumes:
+  backup-local:
+  backup-state:
+  backrest-config:
+  backrest-data:
+  backrest-cache:
+
+networks:
+  docker-socket:
+    internal: true

@@ -17,6 +17,7 @@ labels), and uses a socket proxy. The test suite starts each of them, so they st
 | [`per-location`](https://github.com/MauriceNino/backup/tree/main/examples/per-location)               | Retention and schedule per location.                                                                          |
 | [`direct-mode`](https://github.com/MauriceNino/backup/tree/main/examples/direct-mode)                 | An offsite location in `direct` mode that only warns when it fails.                                           |
 | [`notifications`](https://github.com/MauriceNino/backup/tree/main/examples/notifications)             | Notification URLs from a secret file, and a monitoring ping.                                                  |
+| [`manual-backrest`](https://github.com/MauriceNino/backup/tree/main/examples/manual-backrest)         | A local folder backed up by hand into a local repository, with Backrest to browse and restore the snapshots.  |
 | [`socket-proxy-strict`](https://github.com/MauriceNino/backup/tree/main/examples/socket-proxy-strict) | A proxy that only allows exec into named containers.                                                          |
 
 Copy one, change the images and volumes, and run `docker compose exec backup cli jobs` to check it.
