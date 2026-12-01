@@ -72,6 +72,9 @@ class GlobalConfig:
     overdue_factor: Value[float]
     jobs: dict[str, YamlJob]
     warnings: list[str] = field(default_factory=lambda: [])
+    # Where the API listens (host and port), None when it is off. It always comes with a token.
+    api_listen: Value[tuple[str, int] | None] = field(default_factory=lambda: Value(None, "built-in default"))
+    api_token: Value[str | None] = field(default_factory=lambda: Value(None, "built-in default"))
 
     def location_names(self) -> list[str]:
         return list(self.locations)

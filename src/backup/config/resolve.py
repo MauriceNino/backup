@@ -60,6 +60,8 @@ class JobSettings:
     post: Value[str] | None
     final: Value[str] | None
     ping: Value[str] | None
+    # Whether the job can be started over the API (`BACKUP_API_LISTEN`)
+    allow_api: Value[bool]
 
     @property
     def is_stdin(self) -> bool:
@@ -231,4 +233,5 @@ def resolve_job(config: GlobalConfig, job: Layer, default_name: Value[str], prob
         post=inherited("post"),
         final=inherited("final"),
         ping=inherited("ping"),
+        allow_api=job.get("allow-api") or Value(False, BUILT_IN),
     )

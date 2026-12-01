@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 from backup import cli_helpers, get_version
+from backup.api import ApiServer
 from backup.cli_data import add_parsers, run_data_command
 from backup.commands import CommandResult
 from backup.config.loader import load_global_config
@@ -168,17 +169,34 @@ def cmd_serve(env: Mapping[str, str]) -> int:
             return runner.run(job)
         if task.kind == "location" and job:
             return runner.run(job, only=task.location)
+        if task.kind == "trigger" and job:
+            return runner.run(job, primary_only=True)
         if task.kind in ("prune", "check"):
             return runner.maintain(task.kind, task.name)
         return None
 
     scheduler = Scheduler(config, state, lambda: discover_jobs(config, source), run_task, executor, stop, wake)
+    api: ApiServer | None = None
+    if config.api_listen.value is not None and config.api_token.value is not None:
+        host, port = config.api_listen.value
+        try:
+            api = ApiServer(host, port, config.api_token.value, scheduler, stop)
+        except OSError as error:
+            log.error("Can't listen on %s:%d for the API: %s", host, port, error.strerror or error)
+            source.close()
+            return 1
     threading.Thread(target=source.watch, args=(wake.set, stop), daemon=True).start()
+    if api is not None:
+        api.start()
+        log.info("The API listens on %s:%d, jobs with backup.allow-api can be started with it", *api.address)
     log.info("Ready, waiting for the jobs to become due", extra={"ok": True})
     try:
         scheduler.serve(lambda: datetime.now().astimezone(), time.monotonic)
     finally:
-        # Running jobs are interrupted (`stop` is set), then run their post and final hooks before we exit
+        # No new requests. Running jobs are interrupted (`stop` is set), then run their post and final hooks before we
+        # exit, and the requests that wait for them get their answer
+        if api is not None:
+            api.close()
         executor.shutdown(wait=True)
         source.close()
     log.info("Stopped")

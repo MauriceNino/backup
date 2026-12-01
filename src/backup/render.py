@@ -129,6 +129,14 @@ def render_global(config: GlobalConfig, style: Style | None = None) -> str:
             _row("include_stopped", config.include_stopped, str(config.include_stopped.value).lower()),
             _row("state_dir", config.state_dir),
             _row("overdue_factor", config.overdue_factor),
+            *(
+                [
+                    _row("api.listen", config.api_listen, f"{config.api_listen.value[0]}:{config.api_listen.value[1]}"),
+                    _row("api.token", config.api_token, MASK),
+                ]
+                if config.api_listen.value is not None
+                else []
+            ),
             _row(
                 "notifications.urls",
                 config.notification_urls,
@@ -179,6 +187,7 @@ def _job_rows(settings: JobSettings) -> list[tuple[str, str, str]]:
         ("post", settings.post, _first_line(settings.post)),
         ("final", settings.final, _first_line(settings.final)),
         ("ping", settings.ping, mask_url(settings.ping.value) if settings.ping else None),
+        ("allow-api", settings.allow_api if settings.allow_api.value else None, "true"),
     ]
     rows += [_row(label, value, text) for label, value, text in optional if value is not None]
     return rows

@@ -414,6 +414,66 @@ class TestPlainSettings:
         assert "can't read /nonexistent" in _problems({"BACKUP_CONCURRENCY_FILE": "/nonexistent"})
 
 
+class TestApi:
+    def test_off_by_default(self) -> None:
+        config = load_global_config(_one_location())
+
+        assert config.api_listen.value is None
+        assert config.api_token.value is None
+
+    def test_listen_and_token(self) -> None:
+        config = load_global_config({**_one_location(), "BACKUP_API_LISTEN": ":8080", "BACKUP_API_TOKEN": " s3cret\n"})
+
+        assert config.api_listen.value == ("0.0.0.0", 8080)  # noqa: S104
+        assert config.api_listen.source == "env BACKUP_API_LISTEN"
+        assert config.api_token.value == "s3cret"
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [("127.0.0.1:9000", ("127.0.0.1", 9000)), ("[::1]:9000", ("::1", 9000)), ("backup:80", ("backup", 80))],
+    )
+    def test_addresses(self, raw: str, expected: tuple[str, int]) -> None:
+        config = load_global_config({**_one_location(), "BACKUP_API_LISTEN": raw, "BACKUP_API_TOKEN": "t"})
+
+        assert config.api_listen.value == expected
+
+    @pytest.mark.parametrize("raw", ["8080", "localhost", ":0", ":70000", ":http", "host:"])
+    def test_bad_addresses(self, raw: str) -> None:
+        assert "isn't an address like :8080" in _problems({"BACKUP_API_LISTEN": raw, "BACKUP_API_TOKEN": "t"})
+
+    def test_the_token_comes_from_a_file(self, tmp_path: Path) -> None:
+        path = tmp_path / "token"
+        path.write_text("from-file\n", encoding="utf-8")
+
+        config = load_global_config(
+            {**_one_location(), "BACKUP_API_LISTEN": ":8080", "BACKUP_API_TOKEN_FILE": str(path)}
+        )
+
+        assert config.api_token.value == "from-file"
+
+    def test_never_without_a_token(self) -> None:
+        problems = _problems({"BACKUP_API_LISTEN": ":8080"})
+
+        assert "the API needs a token" in problems
+
+    def test_an_empty_token_is_one_problem(self) -> None:
+        problems = _problems({"BACKUP_API_LISTEN": ":8080", "BACKUP_API_TOKEN": "  "})
+
+        assert "is empty" in problems
+        assert "needs a token" not in problems
+
+    def test_a_token_without_an_address_is_ignored_with_a_warning(self) -> None:
+        config = load_global_config({**_one_location(), "BACKUP_API_TOKEN": "t"})
+
+        assert config.api_listen.value is None
+        assert config.warnings == ["BACKUP_API_TOKEN: ignored, the API is off without BACKUP_API_LISTEN"]
+
+    def test_the_variables_are_known(self) -> None:
+        config = load_global_config({**_one_location(), "BACKUP_API_LISTEN": ":1", "BACKUP_API_TOKEN": "t"})
+
+        assert config.warnings == []
+
+
 def test_problems_are_collected(make_config: ConfigFactory) -> None:
     yaml = """
 jobs:

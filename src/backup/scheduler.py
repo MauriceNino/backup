@@ -5,6 +5,7 @@ The tasks are:
 - a **job** on its schedule: the primary location, and every other location without a schedule of its own
 - a **location of a job** that has a schedule of its own (`backup.schedule.s3`, or `schedule` on the location)
 - **prune** and **check** of a location, on the schedules of the location
+- a **trigger**: a run of a job to its primary location that somebody asked for over the API
 
 Tasks of the same job never overlap. One that comes due while another of its job is running waits for it, and is skipped
 with a warning when its next time has come as well.
@@ -13,7 +14,7 @@ with a warning when its next time has come as well.
 import logging
 import threading
 from collections.abc import Callable, Mapping
-from concurrent.futures import Executor
+from concurrent.futures import Executor, Future
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
@@ -22,7 +23,7 @@ from backup.config.model import GlobalConfig
 from backup.config.types import Schedule
 from backup.jobs import Job
 from backup.logs import align
-from backup.state import StateStore
+from backup.state import JobState, StateStore
 
 log = logging.getLogger("backup")
 
@@ -33,7 +34,7 @@ EVENT_DEBOUNCE = 2.0
 
 @dataclass(frozen=True)
 class Task:
-    kind: Literal["job", "location", "prune", "check"]
+    kind: Literal["job", "location", "trigger", "prune", "check"]
     # The job, or the location for prune and check
     name: str
     # The location a `location` task serves
@@ -42,11 +43,13 @@ class Task:
     @property
     def guard(self) -> str:
         """Tasks with the same guard don't run at the same time."""
-        return f"job:{self.name}" if self.kind in ("job", "location") else f"{self.kind}:{self.name}"
+        return f"job:{self.name}" if self.kind in ("job", "location", "trigger") else f"{self.kind}:{self.name}"
 
     def __str__(self) -> str:
         if self.kind == "job":
             return f"job {self.name}"
+        if self.kind == "trigger":
+            return f"job {self.name} (started over the API)"
         if self.kind == "location":
             return f"job {self.name} to {self.location}"
         return f"{self.kind} of {self.name}"
@@ -139,8 +142,14 @@ class Scheduler:
         self._wake = wake
         self._plan = Plan()
         self._jobs: dict[str, Job] = {}
+        # Every job found, the ones with problems too
+        self._found: dict[str, Job] = {}
         self._running: set[str] = set()
-        self._lock = threading.Lock()
+        # The task and future of what runs for a guard, and the trigger that waits for it to be done
+        self._current: dict[str, tuple[Task, Future[object]]] = {}
+        self._queued: dict[str, tuple[Task, Job, Future[object]]] = {}
+        # Reentrant: an executor that runs the task in the thread that submits it takes the lock again
+        self._lock = threading.RLock()
         self._last_discovery: float | None = None
 
     def refresh(self, now: datetime) -> None:
@@ -151,6 +160,7 @@ class Scheduler:
             log.error("Can't discover the jobs, keeping the last known ones: %s", error)
             return
         self._jobs = {job.name: job for job in jobs if job.ok}
+        self._found = {job.name: job for job in jobs}
         for job in jobs:
             if not job.ok:
                 log.error("Job %s has problems and isn't scheduled: %s", job.name, "; ".join(job.problems))
@@ -239,18 +249,76 @@ class Scheduler:
                 # Otherwise it stays due and starts when the one before it is done
                 continue
             self._plan.advance(task, now)
-            self._executor.submit(self._work, task, job)
+            with self._lock:
+                self._start(task, job)
             started.append(task)
         return started
 
-    def _work(self, task: Task, job: Job | None) -> None:
+    def _start(self, task: Task, job: Job | None) -> Future[object]:
+        """Run the task on the executor. The caller holds the lock and has put the guard in `_running`."""
+        future = self._executor.submit(self._work, task, job)
+        # An executor that runs the task right away has finished it (and the guard is free) when it returns
+        if task.guard in self._running:
+            self._current[task.guard] = (task, future)
+        return future
+
+    def _work(self, task: Task, job: Job | None) -> object:
         try:
-            self._run(task, job)
+            return self._run(task, job)
         except Exception:
             log.exception("%s crashed", str(task).capitalize())
+            return None
         finally:
             with self._lock:
-                self._running.discard(task.guard)
+                self._current.pop(task.guard, None)
+                queued = self._queued.pop(task.guard, None)
+                if queued is None:
+                    self._running.discard(task.guard)
+                elif self._stop.is_set() or not queued[2].set_running_or_notify_cancel():
+                    # Shutting down: the trigger that waits is cancelled. Or the one who waits for it gave up.
+                    queued[2].cancel()
+                    self._running.discard(task.guard)
+                else:
+                    # The guard stays taken: the run somebody asked for is next
+                    waiting = queued[2]
+                    self._start(queued[0], queued[1]).add_done_callback(lambda done: waiting.set_result(done.result()))
+
+    def job(self, name: str) -> Job | None:
+        """A job found on the last look at the containers, one with problems too."""
+        return self._found.get(name)
+
+    def running(self, name: str) -> bool:
+        """Whether a run of the job (or the upload to one of its locations) is going, or about to start."""
+        with self._lock:
+            return Task("job", name).guard in self._running
+
+    def last_state(self, name: str) -> JobState:
+        return self._state.get(name)
+
+    def trigger(
+        self, name: str, *, force: bool = False
+    ) -> tuple[Future[object], Literal["started", "joined", "queued"]]:
+        """Start a run of the job to its primary location, for somebody who waits for it.
+
+        When the job is running (a full run of it) the trigger joins that run: it ends with the same result, and no
+        second run starts. With `force`, or when what runs is only the upload to one location, a run is queued to start
+        when the current one is done, and the future is the one of that run. Triggers that come while a run is queued
+        share it. The result of the future is whatever the run function returned: None when it crashed.
+        """
+        job = self._jobs.get(name)
+        if job is None:
+            raise KeyError(name)
+        task = Task("trigger", name)
+        with self._lock:
+            if task.guard not in self._running:
+                self._running.add(task.guard)
+                return self._start(task, job), "started"
+            current_task, current = self._current.get(task.guard, (None, None))
+            if not force and current_task is not None and current is not None and current_task.kind != "location":
+                return current, "joined"
+            if task.guard not in self._queued:
+                self._queued[task.guard] = (task, job, Future())
+            return self._queued[task.guard][2], "queued"
 
     def serve(self, clock: Callable[[], datetime], monotonic: Callable[[], float]) -> None:
         while not self._stop.is_set():

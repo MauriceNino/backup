@@ -151,8 +151,8 @@ class Setup:
     def __init__(self, runner: JobRunner, job: Job, state: StateStore, cancel: threading.Event) -> None:
         self.runner, self.job, self.state, self.cancel = runner, job, state, cancel
 
-    def run(self, only: str | None = None):  # noqa: ANN201
-        return self.runner.run(self.job, only=only)
+    def run(self, only: str | None = None, *, primary_only: bool = False):  # noqa: ANN201
+        return self.runner.run(self.job, only=only, primary_only=primary_only)
 
 
 SetupFactory = Callable[..., Setup]
@@ -498,6 +498,41 @@ class TestSeveralLocations:
 
         assert outcome.result == "success"
         assert log.events == ["exec p", "ensure late", "backup late", "exec q", "forget late daily=3", "exec f"]
+
+    def test_primary_only_is_a_full_run_that_stops_at_the_primary_location(
+        self, setup_for: SetupFactory, log: Log
+    ) -> None:
+        s = setup_for(
+            {"backup.locations": "local,copy1,direct1", "backup.pre": "p", "backup.post": "q", "backup.final": "f"}
+        )
+
+        outcome = s.run(primary_only=True)
+
+        assert outcome.result == "success"
+        assert outcome.snapshot_id == "snap-local"
+        assert log.events == ["exec p", "ensure local", "backup local", "exec q", "forget local daily=3", "exec f"]
+        assert not outcome.partial
+
+    def test_primary_only_counts_as_the_last_run_of_the_job(self, setup_for: SetupFactory) -> None:
+        s = setup_for({"backup.locations": "local,copy1"})
+
+        s.run(primary_only=True)
+
+        state = s.state.get("shop-db")
+        assert state.last_result == "success"
+        assert state.last_success is not None
+        assert state.last_snapshot == "snap-local"
+        assert state.locations["local"].last_result == "success"
+        assert "copy1" not in state.locations
+
+    def test_primary_only_failure_is_recorded_too(self, setup_for: SetupFactory, log: Log) -> None:
+        s = setup_for({"backup.locations": "local,copy1"})
+        log.failing = {"backup:local"}
+
+        outcome = s.run(primary_only=True)
+
+        assert outcome.result == "failure"
+        assert s.state.get("shop-db").last_result == "failure"
 
     def test_partial_runs_leave_the_state_of_the_job_alone(self, setup_for: SetupFactory, log: Log) -> None:
         s = setup_for({"backup.locations": "local,latecopy"})

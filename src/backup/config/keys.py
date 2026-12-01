@@ -42,6 +42,8 @@ KEYS: dict[str, KeySpec] = {
     spec.name: spec
     for spec in (
         _spec("enable", bool),
+        # Not inheritable: every job that can be started over the API opts in on its own
+        _spec("allow-api", bool),
         _spec("name", NameType),
         _spec("container", TextType),
         _spec("schedule", ScheduleType, inheritable=True, per_location=True),

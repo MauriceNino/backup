@@ -13,6 +13,7 @@ The job is shown with the problem by `backup jobs`.
 | Label                         | Meaning                                                                                                                                          |
 | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `backup.enable`               | `true` to opt in. Required. `false` is the same as no label.                                                                                     |
+| `backup.allow-api`            | `true`: the job can be started over the [API](api). Default `false`, and not a job default.                                                      |
 | `backup.name`                 | Job name. Default `<compose project>-<service>`, or the container name.                                                                          |
 | `backup.schedule`             | Cron expression, `@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly` or `@every 6h`.                                                           |
 | `backup.schedule.<location>`  | Schedule for one location, which is then served separately from the job's schedule.                                                              |

@@ -1,10 +1,13 @@
 from collections.abc import Mapping
 
+import pytest
+
 from backup.config.keys import Value
 from backup.config.labels import layer_from_labels
 from backup.config.model import GlobalConfig
 from backup.config.resolve import JobLocation, JobSettings, resolve_job
 from backup.config.types import Retention, Schedule
+from backup.errors import ConfigProblems
 from tests.conftest import ConfigFactory
 
 
@@ -161,6 +164,21 @@ class TestSettings:
         assert ok(config, {"backup.stdin.preset": "postgres"}).mount_paths == ()
         assert ok(config, {"backup.stdin.preset": "sqlite:/data/db.sqlite"}).mount_paths == ("/data/db.sqlite",)
         assert ok(config, {"backup.stdin.command": "pg_dump x"}).mount_paths == ()
+
+    def test_the_api_is_opt_in_per_job(self, make_config: ConfigFactory) -> None:
+        config = make_config()
+
+        assert ok(config, {}).allow_api.value is False
+        assert ok(config, {"backup.allow-api": "true"}).allow_api.value is True
+        # `_` and `-` are the same in a key
+        assert ok(config, {"backup.allow_api": "true"}).allow_api.value is True
+        assert ok(config, {"backup.allow-api": "false"}).allow_api.value is False
+
+    def test_the_api_can_not_be_allowed_for_all_jobs(self, make_config: ConfigFactory) -> None:
+        with pytest.raises(ConfigProblems) as caught:
+            make_config("jobs:\n  defaults:\n    allow-api: true\nlocations:\n  l: {repository: /r, password: x}\n")
+
+        assert "allow-api can't be a default" in "\n".join(caught.value.problems)
 
     def test_single_location_is_implied(self, make_config: ConfigFactory) -> None:
         config = make_config(

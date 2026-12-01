@@ -39,6 +39,8 @@ _PLAIN_ENV = (
     "INCLUDE_STOPPED",
     "STATE_DIR",
     "OVERDUE_FACTOR",
+    "API_LISTEN",
+    "API_TOKEN",
 )
 # The reserved key of `jobs` (in the file and in BACKUP_JOBS) with the defaults of all jobs
 JOB_DEFAULTS = "defaults"
@@ -294,6 +296,44 @@ def _with_env_files(name: str, location: Location, sources: dict[str, str], prob
     return location.model_copy(update={"env": env})
 
 
+def parse_listen(raw: str) -> tuple[str, int]:
+    """`:8080` (every interface), `127.0.0.1:8080` or `[::1]:8080` as host and port."""
+    host, separator, port = raw.strip().rpartition(":")
+    if not separator or not port.isdigit() or not 1 <= int(port) <= 65535:
+        raise ValueError(f"{raw!r} isn't an address like :8080 or 127.0.0.1:8080")
+    return host.strip("[]") or "0.0.0.0", int(port)  # noqa: S104
+
+
+def _api(
+    env: Mapping[str, str], problems: list[str], warnings: list[str]
+) -> tuple[Value[tuple[str, int] | None], Value[str | None]]:
+    """The address the API listens on and its token. Without an address there is no API, and an address without a
+    token is refused: the API starts backups, so it never runs open."""
+    listen: Value[tuple[str, int] | None] = Value(None, "built-in default")
+    token: Value[str | None] = Value(None, "built-in default")
+    if (raw := env.get(ENV_PREFIX + "API_LISTEN")) is not None and raw.strip():
+        where = "env BACKUP_API_LISTEN"
+        try:
+            listen = Value(parse_listen(raw), where)
+        except ValueError as error:
+            problems.append(f"{where}: {error}")
+    empty = False
+    if (raw := env.get(ENV_PREFIX + "API_TOKEN")) is not None:
+        if raw.strip():
+            token = Value(raw.strip(), "env BACKUP_API_TOKEN")
+        else:
+            empty = True
+            problems.append("BACKUP_API_TOKEN (or BACKUP_API_TOKEN_FILE) is empty")
+    if listen.value is not None and token.value is None and not empty:
+        problems.append(
+            f"{listen.source}: the API needs a token, set BACKUP_API_TOKEN or BACKUP_API_TOKEN_FILE "
+            "(it starts backups, so it doesn't run without one)"
+        )
+    if listen.value is None and token.value is not None:
+        warnings.append("BACKUP_API_TOKEN: ignored, the API is off without BACKUP_API_LISTEN")
+    return listen, token
+
+
 def _parse_single[T](adapter: TypeAdapter[T], raw: object, default: T, where: str, problems: list[str]) -> Value[T]:
     try:
         return Value(adapter.validate_python(raw), where)
@@ -430,6 +470,8 @@ def load_global_config(env: Mapping[str, str]) -> GlobalConfig:
         if var.startswith(ENV_PREFIX) and var not in known and _retired(var) is None:
             warnings.append(f"{var}: unknown environment variable, ignored")
 
+    api_listen, api_token = _api(env, problems, warnings)
+
     if default_locations := defaults.get("locations"):
         problems += [
             f"{default_locations.source}: unknown location {name!r}"
@@ -451,4 +493,6 @@ def load_global_config(env: Mapping[str, str]) -> GlobalConfig:
         overdue_factor=overdue_factor,
         jobs=jobs,
         warnings=warnings,
+        api_listen=api_listen,
+        api_token=api_token,
     )

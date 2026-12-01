@@ -1,5 +1,5 @@
 import threading
-from concurrent.futures import Executor, Future
+from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -150,19 +150,17 @@ class Inline(Executor):
         self.held: list[Any] = []
         self.hold = False
 
-    def submit(self, fn: Any, /, *args: Any, **kwargs: Any) -> Future[None]:  # pyright: ignore[reportIncompatibleMethodOverride]
-        future: Future[None] = Future()
+    def submit(self, fn: Any, /, *args: Any, **kwargs: Any) -> Future[Any]:  # pyright: ignore[reportIncompatibleMethodOverride]
+        future: Future[Any] = Future()
         if self.hold:
             self.held.append((fn, args, future))
         else:
-            fn(*args, **kwargs)
-            future.set_result(None)
+            future.set_result(fn(*args, **kwargs))
         return future
 
     def release(self) -> None:
         for fn, args, future in self.held:
-            fn(*args)
-            future.set_result(None)
+            future.set_result(fn(*args))
         self.held.clear()
 
 
@@ -339,3 +337,229 @@ class TestScheduler:
 
         assert scheduler.tick(at(13)) == [job_task("c0")]
         assert scheduler.tick(at(14)) == [job_task("c0")]
+
+
+class TestTrigger:
+    """A run somebody asks for over the API."""
+
+    def scheduler(
+        self,
+        make_config: ConfigFactory,
+        tmp_path: Path,
+        ran: list[str],
+        executor: Inline,
+        *,
+        stop: threading.Event | None = None,
+        **extra: str,
+    ) -> Scheduler:
+        config = make_config(YAML)
+        jobs = jobs_for(config, "@hourly", extra={"backup.allow-api": "true", **extra})
+
+        def run(task: Task, job: Job | None) -> str:
+            del job
+            ran.append(str(task))
+            return f"done {task}"
+
+        scheduler = Scheduler(
+            config, StateStore(tmp_path), lambda: jobs, run, executor, stop or threading.Event(), threading.Event()
+        )
+        scheduler.refresh(T0)
+        return scheduler
+
+    def test_runs_the_job_to_the_primary_location(self, make_config: ConfigFactory, tmp_path: Path) -> None:
+        ran: list[str] = []
+        scheduler = self.scheduler(make_config, tmp_path, ran, Inline())
+
+        future, status = scheduler.trigger("c0")
+
+        assert status == "started"
+        assert future.result() == "done job c0 (started over the API)"
+        assert ran == ["job c0 (started over the API)"]
+
+    def test_the_guard_is_free_again_afterwards(self, make_config: ConfigFactory, tmp_path: Path) -> None:
+        ran: list[str] = []
+        scheduler = self.scheduler(make_config, tmp_path, ran, Inline())
+
+        scheduler.trigger("c0")
+        _future, status = scheduler.trigger("c0")
+
+        assert status == "started"
+        assert scheduler.tick(at(13)) == [job_task("c0")]
+
+    def test_unknown_jobs_and_jobs_with_problems(self, make_config: ConfigFactory, tmp_path: Path) -> None:
+        scheduler = self.scheduler(make_config, tmp_path, [], Inline(), **{"backup.locations": "nowhere"})
+
+        with pytest.raises(KeyError):
+            scheduler.trigger("c0")
+        with pytest.raises(KeyError):
+            scheduler.trigger("other")
+        broken = scheduler.job("c0")
+        assert broken is not None
+        assert not broken.ok
+
+    def test_joins_the_run_that_is_going(self, make_config: ConfigFactory, tmp_path: Path) -> None:
+        ran: list[str] = []
+        executor = Inline()
+        scheduler = self.scheduler(make_config, tmp_path, ran, executor)
+        executor.hold = True
+        scheduler.tick(at(13))
+
+        future, status = scheduler.trigger("c0")
+        again, _ = scheduler.trigger("c0")
+        executor.release()
+
+        assert status == "joined"
+        assert again is future
+        assert future.result() == "done job c0"
+        assert ran == ["job c0"]
+
+    def test_joins_a_trigger_that_is_going_too(self, make_config: ConfigFactory, tmp_path: Path) -> None:
+        ran: list[str] = []
+        executor = Inline()
+        scheduler = self.scheduler(make_config, tmp_path, ran, executor)
+        executor.hold = True
+
+        first, _ = scheduler.trigger("c0")
+        second, status = scheduler.trigger("c0")
+        executor.release()
+
+        assert status == "joined"
+        assert second is first
+        assert ran == ["job c0 (started over the API)"]
+
+    def test_force_waits_for_the_run_that_is_going_and_then_runs_again(
+        self, make_config: ConfigFactory, tmp_path: Path
+    ) -> None:
+        ran: list[str] = []
+        executor = Inline()
+        scheduler = self.scheduler(make_config, tmp_path, ran, executor)
+        executor.hold = True
+        scheduler.tick(at(13))
+
+        future, status = scheduler.trigger("c0", force=True)
+        also, also_status = scheduler.trigger("c0", force=True)
+
+        assert (status, also_status) == ("queued", "queued")
+        # one run for everybody who forces while one is queued
+        assert also is future
+        assert not future.done()
+        assert ran == []
+
+        executor.release()
+
+        assert ran == ["job c0", "job c0 (started over the API)"]
+        assert future.done()
+        assert not future.cancelled()
+
+    def test_nothing_else_of_the_job_starts_between_the_run_and_the_queued_one(
+        self, make_config: ConfigFactory, tmp_path: Path
+    ) -> None:
+        ran: list[str] = []
+        executor = Inline()
+        scheduler = self.scheduler(make_config, tmp_path, ran, executor)
+        executor.hold = True
+        scheduler.tick(at(13))
+        scheduler.trigger("c0", force=True)
+
+        # the next hourly run is due, and the job's guard is taken the whole time
+        assert scheduler.tick(at(14)) == []
+
+    def test_the_upload_to_a_location_is_not_a_backup_to_join(self, make_config: ConfigFactory, tmp_path: Path) -> None:
+        ran: list[str] = []
+        executor = Inline()
+        scheduler = self.scheduler(make_config, tmp_path, ran, executor, **{"backup.locations": "local,s3"})
+        # the job and the nightly upload to s3 are due together: the upload waits for the job
+        night = at(3, 0, 1).replace(day=1, month=12)
+        executor.hold = True
+        assert scheduler.tick(night) == [Task("job", "c0")]
+        executor.release()
+        assert scheduler.tick(night.replace(second=3)) == [Task("location", "c0", "s3")]
+
+        _future, status = scheduler.trigger("c0")
+
+        assert status == "queued"
+
+    def test_shutting_down_cancels_the_queued_run(self, make_config: ConfigFactory, tmp_path: Path) -> None:
+        ran: list[str] = []
+        executor = Inline()
+        stop = threading.Event()
+        scheduler = self.scheduler(make_config, tmp_path, ran, executor, stop=stop)
+        executor.hold = True
+        scheduler.tick(at(13))
+        future, _ = scheduler.trigger("c0", force=True)
+
+        stop.set()
+        executor.release()
+
+        assert future.cancelled()
+        assert ran == ["job c0"]
+        # and the job can run again
+        executor.hold = False
+        _next, status = scheduler.trigger("c0")
+        assert status == "started"
+
+    def test_a_crash_ends_the_waiting_with_none(self, make_config: ConfigFactory, tmp_path: Path) -> None:
+        config = make_config(YAML)
+        jobs = jobs_for(config, "@hourly", extra={"backup.allow-api": "true"})
+
+        def crash(task: Task, job: Job | None) -> None:
+            raise RuntimeError(str(task))
+
+        scheduler = Scheduler(
+            config, StateStore(tmp_path), lambda: jobs, crash, Inline(), threading.Event(), threading.Event()
+        )
+        scheduler.refresh(T0)
+
+        future, _ = scheduler.trigger("c0")
+
+        assert future.result() is None
+
+    def test_with_real_threads_a_forced_run_follows_the_one_that_is_going(
+        self, make_config: ConfigFactory, tmp_path: Path
+    ) -> None:
+        config = make_config(YAML)
+        jobs = jobs_for(config, "@hourly", extra={"backup.allow-api": "true"})
+        release = threading.Event()
+        started: list[str] = []
+
+        def run(task: Task, job: Job | None) -> str:
+            del job
+            started.append(str(task))
+            assert release.wait(5)
+            return f"done {len(started)}"
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            scheduler = Scheduler(
+                config, StateStore(tmp_path), lambda: jobs, run, executor, threading.Event(), threading.Event()
+            )
+            scheduler.refresh(T0)
+
+            first, first_status = scheduler.trigger("c0")
+            joined, joined_status = scheduler.trigger("c0")
+            queued, queued_status = scheduler.trigger("c0", force=True)
+            release.set()
+
+            assert (first_status, joined_status, queued_status) == ("started", "joined", "queued")
+            assert joined is first
+            assert first.result(5) == "done 1"
+            assert queued.result(5) == "done 2"
+            assert started == ["job c0 (started over the API)"] * 2
+            # nothing is left over
+            _again, status = scheduler.trigger("c0")
+            assert status == "started"
+
+    def test_running_and_last_state(self, make_config: ConfigFactory, tmp_path: Path) -> None:
+        ran: list[str] = []
+        executor = Inline()
+        scheduler = self.scheduler(make_config, tmp_path, ran, executor)
+        store = StateStore(tmp_path)
+        assert not scheduler.running("c0")
+        assert scheduler.last_state("c0") == store.get("c0")
+
+        executor.hold = True
+        scheduler.trigger("c0")
+        assert scheduler.running("c0")
+        assert not scheduler.running("other")
+
+        executor.release()
+        assert not scheduler.running("c0")

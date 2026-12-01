@@ -204,7 +204,9 @@ class JobRunner:
 
     # Jobs
 
-    def run(self, job: Job, only: str | None = None) -> RunOutcome:
+    def run(self, job: Job, only: str | None = None, *, primary_only: bool = False) -> RunOutcome:
+        """`primary_only` is the run of the API: a full run of the job (it counts as the last run, pings and runs all
+        hooks) that stops at the primary location, because the caller waits for it."""
         started = datetime.now().astimezone()
         begin = time.monotonic()
         settings = job.settings
@@ -218,7 +220,7 @@ class JobRunner:
             outcome = self._fail(job, started, "backup.stop needs Docker, which can't be reached")
         else:
             try:
-                plan = make_plan(settings.locations, only)
+                plan = make_plan(settings.locations, settings.locations[0].name if primary_only else only)
             except ValueError as error:
                 return self._fail(job, started, str(error))
             # Copies read the primary, so it is in use too
