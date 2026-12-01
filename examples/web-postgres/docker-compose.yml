@@ -38,7 +38,9 @@ services:
           repository: /repos/local
           password: change-me
         s3:
-          repository: s3:https://s3.eu-central-1.amazonaws.com/my-bucket/backups
+          # Points at the local S3 server below. For AWS use s3:https://s3.eu-central-1.amazonaws.com/my-bucket/backups
+          # with your own keys.
+          repository: s3:http://s3:9000/backups
           password: change-me
           env:
             AWS_ACCESS_KEY_ID: change-me
@@ -57,12 +59,23 @@ services:
     volumes:
       # The data of the app, read-only. The database needs no mount, it is dumped.
       - uploads:/sources/uploads:ro
-      - ./backups:/repos/local
+      # The local repository. Better put it on a different disk than the data, see "Local directory" in the docs
+      - backup-local:/repos/local
       - backup-state:/state
       - backup-cache:/cache
     networks:
       - default
       - docker-socket
+
+  # A local S3 server, so the example runs without an AWS account. Remove it when you use a real S3 provider.
+  # The bucket is created by the first backup.
+  s3:
+    image: rustfs/rustfs:latest
+    environment:
+      RUSTFS_ACCESS_KEY: change-me
+      RUSTFS_SECRET_KEY: change-me
+    volumes:
+      - s3-data:/data
 
   # Gives the backup container only the Docker API calls it needs, see "Docker socket proxy" in the docs
   socket-proxy:
@@ -81,8 +94,10 @@ services:
       - docker-socket
 
 volumes:
+  backup-local:
   db:
   uploads:
+  s3-data:
   backup-state:
   backup-cache:
 

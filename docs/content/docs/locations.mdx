@@ -91,7 +91,37 @@ local:
 ```
 
 Mount a directory or volume at `/repos/local` without `:ro`. Put it on another disk than the data, or it protects
-against less than you think.
+against less than you think. There are two ways to do that.
+
+A bind mount of a path on the other disk. You see the files on the host and can copy them off-site with `rsync`:
+
+```yaml
+services:
+  backup:
+    volumes:
+      - /mnt/backup-disk/repos:/repos/local
+```
+
+Or a named volume that points at that path, which keeps the Compose file the same as with a plain volume:
+
+```yaml
+services:
+  backup:
+    volumes:
+      - backup-local:/repos/local
+
+volumes:
+  backup-local:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /mnt/backup-disk/repos
+```
+
+Docker doesn't create the directory in either case, so it has to exist before you start. The examples use a plain named
+volume (`backup-local:`) so they run anywhere, but that lives under `/var/lib/docker` on the same disk as the data. A
+volume with `driver_opts` can also mount a network share, for example `type: nfs` with `o: addr=nas.local,rw`.
 
 ### S3 and compatible services
 

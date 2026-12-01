@@ -44,8 +44,8 @@ services:
     volumes:
       # The data of the containers to back up, read-only
       - uploads:/sources/uploads:ro
-      # Where the backups go
-      - ./backups:/repos/local
+      # Where the backups go. Better put them on a different disk than the data, see "Local directory" in the docs
+      - backup-local:/repos/local
       # Results of the runs and restic's cache
       - backup-state:/state
       - backup-cache:/cache
@@ -78,6 +78,7 @@ secrets:
 volumes:
   db:
   uploads:
+  backup-local:
   backup-state:
   backup-cache:
 

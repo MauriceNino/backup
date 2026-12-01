@@ -60,7 +60,8 @@ services:
             weekly: 4
     volumes:
       - nextcloud:/sources/nextcloud:ro
-      - ./backups:/repos/local
+      # The local repository. Better put it on a different disk than the data, see "Local directory" in the docs
+      - backup-local:/repos/local
       - backup-state:/state
       - backup-cache:/cache
     networks:
@@ -84,6 +85,7 @@ services:
       - docker-socket
 
 volumes:
+  backup-local:
   nextcloud:
   db:
   backup-state:

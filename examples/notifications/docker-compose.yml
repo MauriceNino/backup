@@ -32,7 +32,8 @@ services:
         on: [failure, warning]
     volumes:
       - uploads:/sources/uploads:ro
-      - ./backups:/repos/local
+      # The local repository. Better put it on a different disk than the data, see "Local directory" in the docs
+      - backup-local:/repos/local
       - backup-state:/state
     configs:
       - source: notification-urls
@@ -62,6 +63,7 @@ configs:
     content: discord://id/token
 
 volumes:
+  backup-local:
   uploads:
   backup-state:
 

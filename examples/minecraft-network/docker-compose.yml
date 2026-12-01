@@ -76,7 +76,9 @@ services:
           repository: /repos/local
           password: change-me
         s3:
-          repository: s3:https://s3.eu-central-1.amazonaws.com/my-bucket/backups
+          # Points at the local S3 server below. For AWS use s3:https://s3.eu-central-1.amazonaws.com/my-bucket/backups
+          # with your own keys.
+          repository: s3:http://s3:9000/backups
           password: change-me
           env:
             AWS_ACCESS_KEY_ID: change-me
@@ -99,11 +101,22 @@ services:
     volumes:
       # The three server folders are found below this one
       - ./data:/sources/data:ro
-      - ./backups:/repos/local
+      # The local repository. Better put it on a different disk than the data, see "Local directory" in the docs
+      - backup-local:/repos/local
       - backup-state:/state
     networks:
       - default
       - docker-socket
+
+  # A local S3 server, so the example runs without an AWS account. Remove it when you use a real S3 provider.
+  # The bucket is created by the first backup.
+  s3:
+    image: rustfs/rustfs:latest
+    environment:
+      RUSTFS_ACCESS_KEY: change-me
+      RUSTFS_SECRET_KEY: change-me
+    volumes:
+      - s3-data:/data
 
   socket-proxy:
     image: wollomatic/socket-proxy:1
@@ -121,7 +134,9 @@ services:
       - docker-socket
 
 volumes:
+  backup-local:
   mariadb:
+  s3-data:
   backup-state:
 
 networks:

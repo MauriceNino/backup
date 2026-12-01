@@ -54,7 +54,8 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - uploads:/sources/uploads:ro
-      - ./backups:/repos/local
+      # Better put the backups on a different disk than the data, see "Local directory" in the docs
+      - backup-local:/repos/local
 
 secrets:
   restic-password:
@@ -62,6 +63,7 @@ secrets:
 
 volumes:
   uploads:
+  backup-local:
 ```
 
 See the [documentation](https://mauricenino.github.io/backup/) for all labels, locations and restore recipes, and

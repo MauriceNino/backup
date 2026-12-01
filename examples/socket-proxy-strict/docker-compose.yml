@@ -30,7 +30,8 @@ services:
             daily: 7
     volumes:
       - uploads:/sources/uploads:ro
-      - ./backups:/repos/local
+      # The local repository. Better put it on a different disk than the data, see "Local directory" in the docs
+      - backup-local:/repos/local
       - backup-state:/state
     networks:
       - default
@@ -53,6 +54,7 @@ services:
       - docker-socket
 
 volumes:
+  backup-local:
   uploads:
   backup-state:
 
