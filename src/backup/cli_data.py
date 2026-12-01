@@ -1,6 +1,7 @@
 """The commands that read and restore backups: snapshots, files, diff, restore and restic."""
 
 import argparse
+import os
 import posixpath
 import shlex
 import sys
@@ -17,7 +18,7 @@ from backup.docker.client import ContainerActionError
 from backup.forget import ForgetEntry, ForgetError, plan_forget
 from backup.jobs import Job
 from backup.logs import BOLD, CYAN, DIM, GREEN, MAGENTA, RED, YELLOW, Style, detect_output_style
-from backup.restic import Repository, ResticError, run_raw, stream_file
+from backup.restic import Repository, ResticError, restic_env, run_raw, stream_file
 from backup.restore import (
     KEPT_PREFIX,
     RestoreError,
@@ -26,6 +27,7 @@ from backup.restore import (
     existing,
     not_writable,
     plan_restore,
+    restore_in_helper,
     restore_in_place,
     restore_to_directory,
 )
@@ -356,7 +358,7 @@ WRITABLE_MOUNTS = "/writable"
 def _rerun_command(plan: RestorePlan, args: "RestoreArguments", service: str = "backup") -> str:
     """The command that does the same restore in a one-off container that mounts the data a second time, writable. The
     mounts of the Compose file can't be changed with `-v` (`:ro` stays), so the data is mounted somewhere else as well,
-    and `--use-aliases` lets the socket proxy recognize the container. `service` is the Compose service of the backup
+    and `--use-aliases` gives the container the name of the service. `service` is the Compose service of the backup
     container."""
     mounts: dict[str, str] = {}
     names: set[str] = set()
@@ -448,7 +450,13 @@ def _confirm(question: str, yes: bool) -> None:
         raise CommandFailedError("Cancelled, nothing was changed.")
 
 
-def cmd_restore(config: GlobalConfig, discovery: Discovery, args: RestoreArguments, cancel: threading.Event) -> int:
+def cmd_restore(
+    config: GlobalConfig,
+    discovery: Discovery,
+    args: RestoreArguments,
+    cancel: threading.Event,
+    env: Mapping[str, str] | None = None,
+) -> int:
     if args.in_place and args.to:
         raise CommandFailedError("Use either --to or --in-place, not both.")
     job = discovery.job(args.job)
@@ -464,6 +472,7 @@ def cmd_restore(config: GlobalConfig, discovery: Discovery, args: RestoreArgumen
 
     current = None
     target_name: str | None = None
+    helper: str | None = None
     if args.in_place:
         if job is None or job.target is None or job.mounts is None or job.settings is None or job.problems:
             reason = "; ".join(job.problems) if job and job.problems else None
@@ -471,6 +480,7 @@ def cmd_restore(config: GlobalConfig, discovery: Discovery, args: RestoreArgumen
             raise CommandFailedError(f"Can't restore in place: {where}. Restore into a directory with --to instead.")
         current = {source.target_path: source for source in job.mounts.sources}
         target_name = job.target.name
+        helper = job.mounts.helper
     directory = None if args.in_place else (args.to or DEFAULT_RESTORE_DIRECTORY)
     try:
         plan = plan_restore(
@@ -520,7 +530,20 @@ def cmd_restore(config: GlobalConfig, discovery: Discovery, args: RestoreArgumen
     def restore(snapshot_id: str, folder: str, target: str, includes: Sequence[str]) -> int:
         return repo.restore(snapshot_id, folder, target, includes, progress)
 
-    return _perform(discovery, plan, args, target_name, stop, restore, started, StoppedStore(config.state_dir.value))
+    def in_place(restore_plan: RestorePlan) -> int:
+        if helper is None:
+            return restore_in_place(restore_plan, restore)
+        # The data isn't mounted here: a helper container with the mounts of the container does the swap
+        environment = os.environ if env is None else env
+        helper_env = {
+            **restic_env(config.locations[name].location),
+            **{key: value for key, value in environment.items() if key.startswith("DOCKER_")},
+        }
+        return restore_in_helper(restore_plan, helper, helper_env, cancel)
+
+    return _perform(
+        discovery, plan, args, target_name, stop, restore, in_place, started, StoppedStore(config.state_dir.value)
+    )
 
 
 def _perform(
@@ -530,6 +553,7 @@ def _perform(
     container: str | None,
     stop: bool,
     restore: Callable[[str, str, str, Sequence[str]], int],
+    in_place: Callable[[RestorePlan], int],
     started: float,
     store: StoppedStore,
 ) -> int:
@@ -546,7 +570,7 @@ def _perform(
                 _say("info", f"Stopping {container}")
                 group = stop_containers(discovery.source, store, key, [container])
             touched = True
-            files = restore_in_place(plan, restore)
+            files = in_place(plan)
             if group is not None:
                 assert discovery.source is not None
                 _say("info", f"Starting {container}")
@@ -735,7 +759,7 @@ def run_data_command(
                     args.dry_run,
                     args.no_keep,
                 )
-                return cmd_restore(config, discovery, restore_args, cancel)
+                return cmd_restore(config, discovery, restore_args, cancel, env)
     except CommandFailedError as error:
         _err(f"{error}\n")
         return 1

@@ -58,7 +58,7 @@ def _build(
         elif own is None:
             problems.append(f"the data can't be read: {own_error}")
         else:
-            plan = plan_mounts(target.mounts, own.mounts, paths)
+            plan = plan_mounts(target.mounts, own.mounts, paths, target.id if config.mounts.value == "auto" else None)
             problems.extend(plan.problems)
     return Job(
         name=settings.name.value if settings else default_name.value,

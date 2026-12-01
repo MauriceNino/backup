@@ -49,6 +49,8 @@ class Log:
         self.envs: dict[str, Mapping[str, str]] = {}
         self.backups: dict[str, tuple[list[str], list[str], list[str]]] = {}
         self.dumps: dict[str, tuple[list[str], str, list[str], dict[str, str]]] = {}
+        # The helper container a backup was told to use, and the environment for starting it
+        self.helpers: dict[str, tuple[str | None, dict[str, str] | None]] = {}
         # What the fake Docker knows
         self.running: set[str] = {"shop-db-1", "shop-app-1"}
         self.services: dict[str, str] = {"app": "shop-app-1", "db": "shop-db-1"}
@@ -74,9 +76,17 @@ class FakeRepo:
     def ensure(self, copy_from: Repo | None = None) -> None:
         self.log.events.append(f"ensure {self.name}" + (f" from {copy_from.name}" if copy_from else ""))
 
-    def backup_paths(self, paths: Sequence[str], excludes: Sequence[str], tags: Sequence[str]) -> BackupOutcome:
+    def backup_paths(
+        self,
+        paths: Sequence[str],
+        excludes: Sequence[str],
+        tags: Sequence[str],
+        helper: str | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> BackupOutcome:
         self.log.events.append(f"backup {self.name}")
         self.log.backups[self.name] = (list(paths), list(excludes), list(tags))
+        self.log.helpers[self.name] = (helper, dict(env) if env is not None else None)
         self._maybe_fail("backup")
         warning = "some files couldn't be read" if self.name in self.log.incomplete else None
         return BackupOutcome(f"snap-{self.name}", 1024, warning)
@@ -311,10 +321,12 @@ class TestSingleLocation:
         s = setup_for({"backup.locations": "local", "backup.post": "resume", "backup.final": "f"})
         original = FakeRepo.backup_paths
 
-        def backup_then_interrupt(self: FakeRepo, paths: Sequence[str], excludes: Sequence[str], tags: Sequence[str]):  # noqa: ANN202
+        def backup_then_interrupt(  # noqa: ANN202
+            self: FakeRepo, paths: Sequence[str], excludes: Sequence[str], tags: Sequence[str], **kwargs: object
+        ):
             s.cancel.set()
             log.failing.add(f"backup:{self.name}")
-            return original(self, paths, excludes, tags)
+            return original(self, paths, excludes, tags, **kwargs)  # pyright: ignore[reportArgumentType]
 
         FakeRepo.backup_paths = backup_then_interrupt  # pyright: ignore[reportAttributeAccessIssue]
         try:

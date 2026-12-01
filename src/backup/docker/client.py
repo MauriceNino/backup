@@ -2,7 +2,7 @@
 # pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportMissingTypeStubs=false
 # pyright: reportUnknownArgumentType=false
 """The calls to the Docker API. Everything the tool needs from Docker goes through here, and only these endpoints are
-used, which is what the socket proxy allowlist in the docs permits:
+used:
 
 - `GET /version` (the SDK detects the API version with it)
 - `GET /containers/json`
@@ -10,6 +10,13 @@ used, which is what the socket proxy allowlist in the docs permits:
 - `GET /events`
 - `POST /containers/{id}/exec`, `POST /exec/{id}/start` and `GET /exec/{id}/json`, to run hook commands
 - `POST /containers/{id}/stop` and `POST /containers/{id}/start`, to stop containers during a backup or a restore
+
+Reading the data of a container in a helper container (`BACKUP_MOUNTS=auto`) also needs:
+
+- `POST /containers/create`, `POST /containers/{id}/attach`, `POST /containers/{id}/start` and
+  `POST /containers/{id}/wait`, to run restic in it and read what it prints
+- `POST /containers/{id}/kill`, to stop it when the run is interrupted
+- `DELETE /containers/{id}`, to remove it afterwards
 """
 
 import contextlib
@@ -39,6 +46,8 @@ from backup.docker.convert import (
 from backup.targets import Target
 
 LABEL_ENABLE = "backup.enable"
+# On the helper containers, with the name of the backup container that started them
+LABEL_HELPER = "backup.helper"
 # What changes the list of jobs or their labels and mounts
 WATCHED_EVENTS = ["create", "start", "die", "destroy", "rename", "update"]
 
@@ -46,7 +55,7 @@ log = logging.getLogger("backup")
 
 
 class DockerUnavailableError(Exception):
-    """The Docker API can't be reached, or the proxy doesn't allow what we ask."""
+    """The Docker API can't be reached, or refuses what we ask."""
 
 
 class ContainerActionError(Exception):
@@ -242,6 +251,83 @@ class DockerSource:
             return CommandResult(None, truncate(output.decode(errors="replace")), error=problem[0])
         return CommandResult(self._exit_code(exec_id), truncate(output.decode(errors="replace")))
 
+    def run_helper(
+        self,
+        target: str,
+        payload: bytes,
+        out: BinaryIO,
+        err: BinaryIO,
+        on_created: Callable[[str], None],
+        *,
+        writable: bool = False,
+    ) -> int:
+        """Run what `payload` says (see `backup.helper`) in a helper container: the image of the backup container, its
+        mounts (the state, the cache and local repositories) and its network (so a repository on another container is
+        found), plus the mounts of `target`, read-only unless `writable`, at the paths the target has them.
+
+        The output goes to `out` and `err` as it comes, and the exit code is the one of the command. The container is
+        removed at the end. `on_created` gets its id before it starts, to be able to stop it."""
+        api = self._client.api
+        own, reason = self.own()
+        if own is None:
+            raise DockerUnavailableError(reason or "the backup container can't be found")
+        details = cast("dict[str, Any]", api.inspect_container(own.id))
+        user = str(cast("dict[str, Any]", details.get("Config") or {}).get("User") or "")
+        host_config = api.create_host_config(
+            volumes_from=[own.id, f"{target}:{'rw' if writable else 'ro'}"], network_mode=f"container:{own.id}"
+        )
+        created = api.create_container(
+            str(details["Image"]),
+            command=["_entry"],
+            stdin_open=True,
+            user=user or None,
+            labels={LABEL_HELPER: own.name},
+            healthcheck={"test": ["NONE"]},
+            host_config=host_config,
+        )
+        identifier = str(created["Id"])
+        try:
+            on_created(identifier)
+            # Attached before it starts, so none of the output is missed
+            stream: Any = api.attach_socket(identifier, params={"stdin": 1, "stdout": 1, "stderr": 1, "stream": 1})
+            raw = stream._sock  # the hijacked connection
+            try:
+                api.start(identifier)
+                raw.sendall(payload)
+                for kind, data in read_frames(raw):
+                    sink = err if kind == 2 else out
+                    sink.write(data)
+                    sink.flush()
+            finally:
+                raw.close()
+            code = cast("dict[str, Any]", api.wait(identifier)).get("StatusCode")
+            return code if isinstance(code, int) else 255
+        finally:
+            with contextlib.suppress(Exception):
+                api.remove_container(identifier, force=True)
+
+    def signal_helper(self, identifier: str, name: str) -> None:
+        """Send a signal to the command of a helper container."""
+        self._client.api.kill(identifier, name)
+
+    def remove_helpers(self) -> None:
+        """Remove helper containers that an earlier run of this backup container left behind, because it ended while
+        they ran."""
+        own, _ = self.own()
+        if own is None:
+            return
+        try:
+            found = cast(
+                "list[dict[str, Any]]",
+                self._client.api.containers(all=True, filters={"label": [f"{LABEL_HELPER}={own.name}"]}),
+            )
+        except DockerException:
+            return
+        for container in found:
+            log.warning("Removing the helper container %s that a run left behind", str(container["Id"])[:12])
+            with contextlib.suppress(Exception):
+                self._client.api.remove_container(container["Id"], force=True)
+
     def watch(self, on_change: Callable[[], None], stop: threading.Event) -> None:
         """Call `on_change` when containers are created, started, stopped or removed. Reconnects when the stream drops.
         Blocks until `stop` is set, run it in a thread."""
@@ -287,5 +373,5 @@ def read_frames(sock: Any) -> Iterable[tuple[int, bytes]]:
 def _explain(error: Exception) -> str:
     text = str(error)
     if "403 Client Error" in text or "405 Client Error" in text:
-        return f"{text} (the Docker socket proxy denies the request, check its allowlist)"
+        return f"{text} (the Docker API denies the request, a proxy in front of it may not allow it)"
     return text

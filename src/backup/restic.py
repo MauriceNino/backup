@@ -14,6 +14,7 @@ from typing import Any, Protocol, cast
 
 from backup.config.model import Location
 from backup.config.types import Retention
+from backup.helper import helper_argv
 from backup.snapshots import SnapshotInfo, parse_snapshots
 
 log = logging.getLogger("backup")
@@ -132,10 +133,12 @@ def _run(
     timeout: float | None = None,
     stop_on: str | None = None,
     on_status: Callable[[dict[str, Any]], None] | None = None,
+    wrapper: Sequence[str] = (),
 ) -> _Completed:
+    """`wrapper` is a command line that runs restic for us, like `helper_argv`: it then runs in a helper container."""
     try:
         process = subprocess.Popen(  # noqa: S603
-            ["restic", *args],  # noqa: S607
+            [*wrapper, "restic", *args],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             stdin=subprocess.DEVNULL,
@@ -280,7 +283,14 @@ class Repo(Protocol):
 
     def exists(self) -> bool: ...
     def ensure(self, copy_from: "Repo | None" = None) -> None: ...
-    def backup_paths(self, paths: Sequence[str], excludes: Sequence[str], tags: Sequence[str]) -> BackupOutcome: ...
+    def backup_paths(
+        self,
+        paths: Sequence[str],
+        excludes: Sequence[str],
+        tags: Sequence[str],
+        helper: str | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> BackupOutcome: ...
     def backup_command(
         self, argv: Sequence[str], filename: str, tags: Sequence[str], env: Mapping[str, str]
     ) -> BackupOutcome: ...
@@ -305,8 +315,9 @@ class Repository:
         extra_env: Mapping[str, str] | None = None,
         timeout: float | None = None,
         stop_on: str | None = None,
+        wrapper: Sequence[str] = (),
     ) -> _Completed:
-        return _run(args, {**self._env, **(extra_env or {})}, self._cancel, timeout, stop_on)
+        return _run(args, {**self._env, **(extra_env or {})}, self._cancel, timeout, stop_on, wrapper=wrapper)
 
     def exists(self) -> bool:
         done = self._call("cat", "config", "--quiet", timeout=PROBE_TIMEOUT, stop_on=_NO_BUCKET)
@@ -335,13 +346,23 @@ class Repository:
         if init.code != 0:
             raise ResticError(f"can't create the repository of {self.name}: {_problem(init)}")
 
-    def backup_paths(self, paths: Sequence[str], excludes: Sequence[str], tags: Sequence[str]) -> BackupOutcome:
+    def backup_paths(
+        self,
+        paths: Sequence[str],
+        excludes: Sequence[str],
+        tags: Sequence[str],
+        helper: str | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> BackupOutcome:
+        """Back up paths. With `helper` (a container), restic runs in a helper container that has its mounts, so the
+        paths are the ones of that container. `env` is for the process that starts it (how to reach Docker)."""
         args = ["backup", "--json", "--host", HOST]
         for tag in tags:
             args += ["--tag", tag]
         args += [f"--exclude={pattern}" for pattern in excludes]
         args += ["--", *paths]
-        done = self._call(*args)
+        wrapper = helper_argv(helper, forward_env=True) if helper else ()
+        done = self._call(*args, extra_env=env, wrapper=wrapper)
         return self._outcome(done, "backup")
 
     def backup_command(
@@ -456,21 +477,34 @@ class Repository:
     ) -> int:
         """Restore a folder of a snapshot (or parts of it, `includes` are relative to it) into `target`. Returns the
         number of files and folders restored."""
+        return restic_restore(self._env, self._cancel, snapshot, subfolder, target, includes, on_progress)
 
-        def status(message: dict[str, Any]) -> None:
-            percent = message.get("percent_done")
-            if on_progress is not None and isinstance(percent, (int, float)):
-                on_progress(float(percent))
 
-        args = ["restore", f"{snapshot}:{subfolder}", "--target", target, "--json"]
-        for include in includes:
-            args.append(f"--include={include}")
-        done = _run(args, self._env, self._cancel, on_status=status)
-        if done.code != 0:
-            raise ResticError(f"restic restore failed: {_problem(done)}")
-        summaries = [m for m in _messages(done.stdout) if m.get("message_type") == "summary"]
-        restored = summaries[-1].get("files_restored") if summaries else None
-        return restored if isinstance(restored, int) else 0
+def restic_restore(
+    env: Mapping[str, str],
+    cancel: threading.Event | None,
+    snapshot: str,
+    subfolder: str,
+    target: str,
+    includes: Sequence[str] = (),
+    on_progress: Callable[[float], None] | None = None,
+) -> int:
+    """`restic restore` with this environment. Returns the number of files and folders restored."""
+
+    def status(message: dict[str, Any]) -> None:
+        percent = message.get("percent_done")
+        if on_progress is not None and isinstance(percent, (int, float)):
+            on_progress(float(percent))
+
+    args = ["restore", f"{snapshot}:{subfolder}", "--target", target, "--json"]
+    for include in includes:
+        args.append(f"--include={include}")
+    done = _run(args, env, cancel, on_status=status)
+    if done.code != 0:
+        raise ResticError(f"restic restore failed: {_problem(done)}")
+    summaries = [m for m in _messages(done.stdout) if m.get("message_type") == "summary"]
+    restored = summaries[-1].get("files_restored") if summaries else None
+    return restored if isinstance(restored, int) else 0
 
 
 def stream_file(location: Location, snapshot: str, path: str) -> Iterator[bytes]:

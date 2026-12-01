@@ -53,7 +53,6 @@ services:
       - restic-password
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
-      - uploads:/sources/uploads:ro
       # Better put the backups on a different disk than the data, see "Local directory" in the docs
       - backup-local:/repos/local
 

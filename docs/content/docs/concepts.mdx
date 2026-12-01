@@ -33,11 +33,35 @@ A job backs up to one or more locations. The first one is the **primary**, the o
 
 ## Reading the data
 
-The backup container reads the files of other containers through its own mounts. Mount the data of every container that
-you back up, read-only, anywhere in the backup container:
+You don't mount the data of the containers you back up into the backup container. The mounts of a container are all it
+takes: by default every volume and bind mount of the container is backed up (`backup.paths` limits it to some of them or
+to folders inside them). Data inside the container's own file system can't be backed up, and neither can tmpfs mounts.
+
+For each run, the backup container starts a short-lived **helper container** from its own image, with the mounts of the
+container that is backed up (`--volumes-from`, read-only) and its own state, cache and network. restic runs in it, so it
+sees the data at the same paths as the container does, and the snapshot holds those paths (`/var/www/uploads/...`). The
+helper container is removed when the run ends, and one that a crash left behind is removed the next time the backup
+container starts.
+
+Creating containers needs rights that amount to root on the host. That is more than reading and running commands, so it
+needs the full Docker API. It only matters if something gets into the backup container, which opens no port to the
+internet and only runs this tool. If you can't accept that, mount the data yourself, see below.
+
+<Callout>
+  The repository credentials reach the helper container over its standard input, not as environment variables of the
+  container, so `docker inspect` doesn't show them.
+</Callout>
+
+### Mounting the data yourself
+
+If you don't want to allow the backup container to create containers (see [Security](security)), set
+`BACKUP_MOUNTS=manual`. The backup container then only reads what it mounts itself, and you mount the data of every
+container that you back up, read-only, anywhere in the backup container:
 
 ```yaml
 backup:
+  environment:
+    BACKUP_MOUNTS: manual
   volumes:
     - ./data/uploads:/sources/uploads:ro
     - nextcloud-data:/sources/nextcloud:ro
@@ -59,14 +83,18 @@ A mount without a match is an error that prints the exact line to add to the Com
 backed up with backup.paths): - shop_db:/sources/shop_db:ro
 ```
 
-By default every volume and bind mount of the container is backed up (`backup.paths` limits it to some of them or to
-folders inside them). Data inside the container's own file system can't be backed up, and neither can tmpfs mounts.
-
 <Callout>
   Volume names are the names Docker knows, which in a Compose project start with the project name (`shop_db` for the
   volume `db` of the project `shop`). In the same Compose file, mount it as `db`. In another one, declare it as
   `external` with the full name.
 </Callout>
 
-There are no helper containers and no `--volumes-from`. Creating containers needs rights that amount to root on the
-host, which the [socket proxy](socket-proxy) deliberately doesn't give to the backup container.
+With the default `BACKUP_MOUNTS=auto`, mounts like these are used too, wherever they have all the data of a container.
+Containers without such mounts are read in a helper container. So mounting the data of one container yourself doesn't
+force you to do it for the others.
+
+<Callout type="warn">
+  A helper container has the mounts of the container that is backed up and those of the backup container, so the two
+  can't use the same path for different data (for example both mounting something at `/cache`). The job then has a
+  problem that says so and prints the lines to mount the data yourself.
+</Callout>

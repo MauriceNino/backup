@@ -12,7 +12,11 @@ from pydantic import BeforeValidator, PlainValidator
 Mode = Literal["copy", "direct"]
 OnError = Literal["fail", "warn"]
 NotifyOn = Literal["failure", "warning", "success"]
+# How the backup container gets at the data of the containers it backs up: `auto` reads what it mounts itself and
+# otherwise starts a helper container with the mounts of the target, `manual` only reads what it mounts itself
+MountMode = Literal["auto", "manual"]
 
+MOUNT_MODES: tuple[MountMode, ...] = ("auto", "manual")
 MODES: tuple[Mode, ...] = ("copy", "direct")
 ON_ERRORS: tuple[OnError, ...] = ("fail", "warn")
 NOTIFY_ON: tuple[NotifyOn, ...] = ("failure", "warning", "success")

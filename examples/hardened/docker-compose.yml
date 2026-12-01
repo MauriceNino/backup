@@ -1,0 +1,89 @@
+# A backup container with as little power as it can have, for people who don't want it to create containers. The data
+# is mounted into it by hand and read-only (BACKUP_MOUNTS=manual), so it never starts a helper container. It is locked
+# down: only a network without a way out, a read-only root file system, no capabilities beyond reading files of any
+# owner, and no way to gain privileges. It doesn't get the Docker socket but a proxy that only allows what it needs:
+# exec in the one container that has hooks, and no stop, start or create. See "Security" in the docs.
+name: hardened
+
+services:
+  app:
+    image: my-web-app:latest
+    volumes:
+      - uploads:/var/www/uploads
+    labels:
+      backup.enable: 'true'
+      backup.pre: my-app maintenance on
+      backup.post: my-app maintenance off
+
+  backup:
+    # Builds the image from this checkout. Production deployments must replace build with
+    # image: ghcr.io/mauricenino/backup:latest
+    build: ../..
+    environment:
+      DOCKER_HOST: tcp://socket-proxy:2375
+      # Only read what is mounted below, never create containers
+      BACKUP_MOUNTS: manual
+      # Example only: production deployments must replace change-me with a strong secret (openssl rand -base64 32).
+      BACKUP_LOCATIONS: |
+        local:
+          repository: /repos/local
+          password: change-me
+      BACKUP_JOBS: |
+        defaults:
+          schedule: '0 4 * * *'
+          retention:
+            daily: 7
+    volumes:
+      # The data of the app, read-only. With BACKUP_MOUNTS=manual every volume that is backed up is mounted here.
+      - uploads:/sources/uploads:ro
+      # The local repository. Better put it on a different disk than the data, see "Local directory" in the docs
+      - backup-local:/repos/local
+      - backup-state:/state
+      - backup-cache:/cache
+    # Only the proxy is reachable from this network, which has no way out. A location on S3 or another server needs a
+    # second network with access to it.
+    networks:
+      - docker-socket
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    cap_add:
+      # Reading files that belong to other users, which is what a backup does
+      - DAC_READ_SEARCH
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+
+  # Gives the backup container only the Docker API calls it needs. It runs as a non-root user and needs the group of the
+  # socket: set it once with: export MAURICENINO_BACKUP_DOCKER_GID=$(stat -c %g /var/run/docker.sock)
+  socket-proxy:
+    image: wollomatic/socket-proxy:1
+    group_add:
+      - '${MAURICENINO_BACKUP_DOCKER_GID:-954}'
+    command:
+      - '-allowfrom=backup'
+      - '-listenip=0.0.0.0'
+      - '-allowGET=^(/v[0-9.]+)?/(version|containers/json|containers/[a-zA-Z0-9_.-]+/json|events|exec/[a-f0-9]+/json)$$'
+      # exec only in the container that has hooks, the exec id is then started wherever it was created
+      - '-allowPOST=^(/v[0-9.]+)?/(containers/(hardened-app-1)/exec|exec/[a-f0-9]+/start)$$'
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - docker-socket
+
+volumes:
+  backup-local:
+  uploads:
+  backup-state:
+  backup-cache:
+
+networks:
+  docker-socket:
+    internal: true

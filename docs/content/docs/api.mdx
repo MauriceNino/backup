@@ -36,8 +36,6 @@ services:
       BACKUP_API_LISTEN: ':8080'
       BACKUP_API_TOKEN_FILE: /run/secrets/backup-api-token
       # ... locations and the rest of the setup
-    volumes:
-      - bot-data:/sources/data:ro
     secrets:
       - backup-api-token
 

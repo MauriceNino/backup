@@ -60,7 +60,7 @@ default.
   docker build -t backup:dev .
   uv run pytest -m integration
   ```
-  They start a Compose stack (a strict socket proxy, Postgres and a REST server) and check every example in
+  They start a Compose stack (Postgres and a REST server) and check every example in
   `examples/`. `BACKUP_IMAGE` picks another image.
 
 ### Docs
@@ -152,14 +152,17 @@ update one, change the version and both checksums (from `SHA256SUMS` on the rele
   - `config/`: Reading and merging the configuration: value types, keys, labels, YAML and environment, resolving a job.
   - `docker/`: Everything that talks to Docker. The rest of the code only sees the plain `Target` and `Mount` types of
     `targets.py`, so it doesn't depend on Docker.
-  - `mounts.py`: Matching the mounts of a container to the ones of the backup container.
+  - `mounts.py`, `helper.py`: Matching the mounts of a container to the ones of the backup container, or reading the
+    data in a helper container that has the mounts of the container. `helper.py` is the command line and the payload
+    of that helper (no Docker in it), the Docker calls are in `docker/client.py`.
   - `jobs.py`, `render.py`, `cli.py`: Building the jobs, printing them, and the `backup` command.
   - `run.py`, `hooks.py`, `restic.py`, `commands.py`: One run of a job, its hooks, restic as a subprocess, and running
     commands. Commands in containers come in as a function, so these don't import the Docker module.
   - `snapshots.py`, `restore.py`, `cli_data.py`: Choosing a snapshot, planning and doing a restore (no Docker in the
     first two), and the commands that list and restore.
   - `stdin.py`, `containers.py`, `cli_helpers.py`: What a stdin backup runs, stopping and starting containers with crash
-    recovery, and the hidden `backup _exec` and `_sqlite` helpers that restic starts to stream the data.
+    recovery, and the hidden `backup _exec`, `_sqlite` and `_helper` commands that restic and the runs start to stream the
+    data, and the `_entry` and `_apply_restore` ones that run inside a helper container.
   - `notify.py`: What is sent after a run (Apprise notifications, pings), with nothing in the core depending on Apprise
     or HTTP.
   - `scheduler.py`, `locks.py`, `state.py`, `healthcheck.py`: When tasks are due, who may use a location right now (runs

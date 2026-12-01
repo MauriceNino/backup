@@ -11,7 +11,7 @@ from pydantic import BeforeValidator, TypeAdapter, ValidationError
 
 from backup.config.keys import KEYS, Layer, Value, parse_key
 from backup.config.model import LOCATION_FIELDS, GlobalConfig, Location, LocationConfig, YamlJob
-from backup.config.types import ListType, NotifyOn, parse_location_name, split_list
+from backup.config.types import ListType, MountMode, NotifyOn, parse_location_name, split_list
 from backup.errors import ConfigError, ConfigProblems
 
 DEFAULT_CONFIG_FILE = "/config/backup.yml"
@@ -29,6 +29,7 @@ _TOP_LEVEL = (
     "jobs",
     "concurrency",
     "include_stopped",
+    "mounts",
     "state_dir",
     "overdue_factor",
 )
@@ -37,6 +38,7 @@ _PLAIN_ENV = (
     "CONFIG",
     "CONCURRENCY",
     "INCLUDE_STOPPED",
+    "MOUNTS",
     "STATE_DIR",
     "OVERDUE_FACTOR",
     "API_LISTEN",
@@ -63,6 +65,7 @@ _int = TypeAdapter(int)
 _bool = TypeAdapter(bool)
 _float = TypeAdapter(float)
 _str = TypeAdapter(str)
+_mount_mode = TypeAdapter(MountMode)
 _urls = TypeAdapter(ListType)
 _notify_on = TypeAdapter(Annotated[tuple[NotifyOn, ...], BeforeValidator(split_list)])
 
@@ -450,6 +453,12 @@ def load_global_config(env: Mapping[str, str]) -> GlobalConfig:
     if (raw := env.get(ENV_PREFIX + "INCLUDE_STOPPED")) is not None:
         include_stopped = _parse_single(_bool, raw, False, "env BACKUP_INCLUDE_STOPPED", problems)
 
+    mounts: Value[MountMode] = Value("auto", "built-in default")
+    if "mounts" in document:
+        mounts = _parse_single(_mount_mode, document["mounts"], "auto", "yaml mounts", problems)
+    if (raw := env.get(ENV_PREFIX + "MOUNTS")) is not None:
+        mounts = _parse_single(_mount_mode, raw, "auto", "env BACKUP_MOUNTS", problems)
+
     state_dir: Value[str] = Value(DEFAULT_STATE_DIR, "built-in default")
     if "state_dir" in document:
         state_dir = _parse_single(_str, document["state_dir"], DEFAULT_STATE_DIR, "yaml state_dir", problems)
@@ -489,6 +498,7 @@ def load_global_config(env: Mapping[str, str]) -> GlobalConfig:
         notify_on=notify_on,
         concurrency=concurrency,
         include_stopped=include_stopped,
+        mounts=mounts,
         state_dir=state_dir,
         overdue_factor=overdue_factor,
         jobs=jobs,

@@ -5,19 +5,19 @@ description: Complete Compose setups for common stacks and for single features
 
 The [`examples/`](https://github.com/MauriceNino/backup/tree/main/examples) folder has small, complete setups. Each has
 a `docker-compose.yml` with the configuration in its environment, spells out every label (no image is assumed to ship
-labels), and uses a socket proxy. The test suite starts each of them, so they stay valid.
+labels). The test suite starts each of them, so they stay valid.
 
-| Example                                                                                               | Shows                                                                                                         |
-| ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| [`web-postgres`](https://github.com/MauriceNino/backup/tree/main/examples/web-postgres)               | A web app and Postgres: a dump every hour, uploads every night, local and S3, ntfy on failure.                |
-| [`nextcloud`](https://github.com/MauriceNino/backup/tree/main/examples/nextcloud)                     | App files with `backup.stop`, a MariaDB dump, and Redis left out.                                             |
-| [`vaultwarden`](https://github.com/MauriceNino/backup/tree/main/examples/vaultwarden)                 | A SQLite database with `sqlite:` and no downtime.                                                             |
-| [`minecraft-network`](https://github.com/MauriceNino/backup/tree/main/examples/minecraft-network)     | Game servers: excludes with re-includes, `save-off` hooks over RCON, a local-only lobby, longer S3 retention. |
-| [`hooks`](https://github.com/MauriceNino/backup/tree/main/examples/hooks)                             | `pre`, `post` and `final` hooks with `when`.                                                                  |
-| [`per-location`](https://github.com/MauriceNino/backup/tree/main/examples/per-location)               | Retention and schedule per location.                                                                          |
-| [`direct-mode`](https://github.com/MauriceNino/backup/tree/main/examples/direct-mode)                 | An offsite location in `direct` mode that only warns when it fails.                                           |
-| [`notifications`](https://github.com/MauriceNino/backup/tree/main/examples/notifications)             | Notification URLs from a secret file, and a monitoring ping.                                                  |
-| [`manual-backrest`](https://github.com/MauriceNino/backup/tree/main/examples/manual-backrest)         | A local folder backed up by hand into a local repository, with Backrest to browse and restore the snapshots.  |
-| [`socket-proxy-strict`](https://github.com/MauriceNino/backup/tree/main/examples/socket-proxy-strict) | A proxy that only allows exec into named containers.                                                          |
+| Example                                                                                           | Shows                                                                                                                                            |
+| ------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| [`web-postgres`](https://github.com/MauriceNino/backup/tree/main/examples/web-postgres)           | A web app and Postgres: a dump every hour, uploads every night, local and S3, ntfy on failure.                                                   |
+| [`nextcloud`](https://github.com/MauriceNino/backup/tree/main/examples/nextcloud)                 | App files with `backup.stop`, a MariaDB dump, and Redis left out.                                                                                |
+| [`vaultwarden`](https://github.com/MauriceNino/backup/tree/main/examples/vaultwarden)             | A SQLite database with `sqlite:` and no downtime.                                                                                                |
+| [`minecraft-network`](https://github.com/MauriceNino/backup/tree/main/examples/minecraft-network) | Game servers: excludes with re-includes, `save-off` hooks over RCON, a local-only lobby, longer S3 retention.                                    |
+| [`hooks`](https://github.com/MauriceNino/backup/tree/main/examples/hooks)                         | `pre`, `post` and `final` hooks with `when`.                                                                                                     |
+| [`per-location`](https://github.com/MauriceNino/backup/tree/main/examples/per-location)           | Retention and schedule per location.                                                                                                             |
+| [`direct-mode`](https://github.com/MauriceNino/backup/tree/main/examples/direct-mode)             | An offsite location in `direct` mode that only warns when it fails.                                                                              |
+| [`notifications`](https://github.com/MauriceNino/backup/tree/main/examples/notifications)         | Notification URLs from a secret file, and a monitoring ping.                                                                                     |
+| [`manual-backrest`](https://github.com/MauriceNino/backup/tree/main/examples/manual-backrest)     | A local folder backed up by hand into a local repository, with Backrest to browse and restore the snapshots.                                     |
+| [`hardened`](https://github.com/MauriceNino/backup/tree/main/examples/hardened)                   | Data mounted by hand (`BACKUP_MOUNTS=manual`) into a locked-down backup container behind a socket proxy: no way out, read-only, no capabilities. |
 
 Copy one, change the images and volumes, and run `docker compose exec backup cli jobs` to check it.

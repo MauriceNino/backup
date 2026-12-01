@@ -360,6 +360,7 @@ class TestPlainSettings:
     NAMES: ClassVar[dict[str, tuple[str, str, object]]] = {
         "BACKUP_CONCURRENCY": ("3", "concurrency", 3),
         "BACKUP_INCLUDE_STOPPED": ("true", "include_stopped", True),
+        "BACKUP_MOUNTS": ("manual", "mounts", "manual"),
         "BACKUP_STATE_DIR": ("/somewhere", "state_dir", "/somewhere"),
         "BACKUP_OVERDUE_FACTOR": ("3", "overdue_factor", 3.0),
     }
@@ -393,10 +394,22 @@ class TestPlainSettings:
         assert getattr(from_file, attribute).value == expected
         assert getattr(from_file, attribute).source == f"yaml {key}"
 
-        other = {"concurrency": "5", "include_stopped": "false", "state_dir": "/other", "overdue_factor": "4"}[key]
+        other = {
+            "concurrency": "5",
+            "include_stopped": "false",
+            "mounts": "auto",
+            "state_dir": "/other",
+            "overdue_factor": "4",
+        }[key]
         both = make_config(f"{key}: {raw}\n", env={**_one_location(), name: other})
         assert getattr(both, attribute).source == f"env {name}"
         assert getattr(both, attribute).value != expected
+
+    def test_mounts_default_to_auto_and_refuse_other_values(self) -> None:
+        config = load_global_config(_one_location())
+
+        assert (config.mounts.value, config.mounts.source) == ("auto", "built-in default")
+        assert "env BACKUP_MOUNTS: Input should be 'auto' or 'manual'" in _problems({"BACKUP_MOUNTS": "sometimes"})
 
     def test_the_path_of_the_file(self, tmp_path: Path) -> None:
         path = tmp_path / "b.yml"

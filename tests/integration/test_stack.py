@@ -109,20 +109,3 @@ def _started_at(stack: Stack, service: str) -> str:
         text=True,
         check=True,
     ).stdout.strip()
-
-
-def test_the_documented_proxy_allowlist_is_enough_and_nothing_else_is_needed(stack: Stack) -> None:
-    log = stack.proxy_log()
-
-    assert "allowed request" in log
-    assert "blocked request" not in log
-
-
-def test_the_proxy_does_not_let_the_backup_container_create_containers(stack: Stack) -> None:
-    script = "import docker; docker.from_env().containers.create('alpine')"
-
-    result = stack.compose("exec", "-T", "backup", "python", "-c", script, check=False)
-
-    assert result.returncode != 0
-    assert "403" in result.stderr or "405" in result.stderr
-    assert "blocked request" in stack.proxy_log()

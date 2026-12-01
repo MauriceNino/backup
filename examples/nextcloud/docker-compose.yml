@@ -46,7 +46,6 @@ services:
     # image: ghcr.io/mauricenino/backup:latest
     build: ../..
     environment:
-      DOCKER_HOST: tcp://socket-proxy:2375
       # Example only: production deployments must replace change-me with a strong secret (openssl rand -base64 32).
       BACKUP_LOCATIONS: |
         local:
@@ -59,30 +58,11 @@ services:
             daily: 7
             weekly: 4
     volumes:
-      - nextcloud:/sources/nextcloud:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
       # The local repository. Better put it on a different disk than the data, see "Local directory" in the docs
       - backup-local:/repos/local
       - backup-state:/state
       - backup-cache:/cache
-    networks:
-      - default
-      - docker-socket
-
-  # Gives the backup container only the Docker API calls it needs, see "Docker socket proxy" in the docs
-  socket-proxy:
-    image: wollomatic/socket-proxy:1
-    group_add:
-      # Group ID of the Docker socket. Set it once with: export MAURICENINO_BACKUP_DOCKER_GID=$(stat -c %g /var/run/docker.sock)
-      - '${MAURICENINO_BACKUP_DOCKER_GID:-954}'
-    command:
-      - '-allowfrom=backup'
-      - '-listenip=0.0.0.0'
-      - '-allowGET=^(/v[0-9.]+)?/(version|containers/json|containers/[a-zA-Z0-9_.-]+/json|events|exec/[a-f0-9]+/json)$$'
-      - '-allowPOST=^(/v[0-9.]+)?/(containers/[a-zA-Z0-9_.-]+/(exec|stop|start)|exec/[a-f0-9]+/start)$$'
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-    networks:
-      - docker-socket
 
 volumes:
   backup-local:
@@ -90,7 +70,3 @@ volumes:
   db:
   backup-state:
   backup-cache:
-
-networks:
-  docker-socket:
-    internal: true

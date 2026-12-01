@@ -51,10 +51,11 @@ container never sees them. A container that doesn't set them is dumped as the de
 - **Restore:** The file is put back, like a file backup (see [Listing and restoring](restore#restoring-in-place))
 - **File extension:** The name of the database file (`/app.db`), `backup.stdin.file-extension` isn't allowed
 
-Needs no tool in the container. The backup container reads the file through its own mount (mount the data of the
-container as for [file backups](concepts#reading-the-data)), opens it read-only, and takes a consistent copy with
-SQLite's online backup, which works on a database that is in use, including WAL mode. The copy is held in memory, so the
-backup container needs about as much memory as the database is big.
+Needs no tool in the container. The file is read from the mounts of the container, like
+[file backups](concepts#reading-the-data) (in a helper container, or through your own mount with
+`BACKUP_MOUNTS=manual`). It is opened read-only and copied with SQLite's online backup, which is consistent and works on
+a database that is in use, including WAL mode. The copy is held in memory, so the container that reads it needs about as
+much memory as the database is big.
 
 ## Custom commands
 

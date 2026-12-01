@@ -28,15 +28,16 @@ bkm1-broken:
   label backup.schedul: unknown key 'schedul'
 ```
 
-Every job is checked: its labels, the locations it names, and that the backup container mounts the data it would back
-up. Jobs with a problem are listed but never run. The exit code is `1` if there is any problem and `0` otherwise.
+Every job is checked: its labels, the locations it names, and that the data it would back up can be read (with
+`BACKUP_MOUNTS=manual`, that the backup container mounts it). Jobs with a problem are listed but never run. The exit
+code is `1` if there is any problem and `0` otherwise.
 
 ## backup config
 
 Shows the effective configuration: the settings of the backup container, the locations, and every job with the value of
 every key and where it came from (`label backup.retention.s3`, `yaml jobs.defaults.schedule`,
-`env BACKUP_JOBS defaults.schedule`, `built-in default`). For file jobs it also shows where each mounted path of the
-container is read in the backup container.
+`env BACKUP_JOBS defaults.schedule`, `built-in default`). For file jobs it also shows how each mounted path of the
+container is read: in the backup container (a path of its own mounts), or in a helper container.
 
 ```text
   bkm1-web  [labels, container bkm1-web-1]
@@ -45,9 +46,12 @@ container is read in the backup container.
     locations         local                       (label backup.locations)
     retention[local]  daily=3,weekly=2,monthly=2  (env BACKUP_JOBS defaults.retention)
     data
-      /etc/app          -> /sources/data/config  (read-only)
-      /var/www/uploads  -> /sources/uploads      (read-only)
+      /etc/app          -> in a helper container  (read-only)
+      /var/www/uploads  -> in a helper container  (read-only)
 ```
+
+With `BACKUP_MOUNTS=manual`, or when you mounted the data into the backup container yourself, the paths are the ones of
+the backup container instead, like `-> /sources/uploads`.
 
 Secrets are masked. The exit code is `1` if the configuration is invalid, Docker can't be reached or a job has a
 problem.
@@ -55,7 +59,7 @@ problem.
 ## Environment
 
 The CLI reads the same configuration as the container, so it needs the same environment. `docker compose exec` provides
-it. The Docker API is reached with `DOCKER_HOST`, like the Docker CLI does.
+it. The Docker API is reached through the socket, or with `DOCKER_HOST`, like the Docker CLI does.
 
 ## backup serve
 

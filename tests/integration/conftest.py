@@ -1,4 +1,4 @@
-"""A real stack for the integration tests: the image under test, a strict socket proxy, Postgres and a REST server.
+"""A real stack for the integration tests: the image under test, Postgres and a REST server.
 
 Needs Docker and the image `BACKUP_IMAGE` (default `backup:dev`, build it with `docker build -t backup:dev .`).
 """
@@ -83,23 +83,10 @@ services:
     image: restic/rest-server:latest
     command: ['rest-server', '--no-auth', '--path', '/data']
 
-  socket-proxy:
-    image: wollomatic/socket-proxy:1
-    group_add: ['{docker_gid}']
-    command:
-      - '-loglevel=DEBUG'
-      - '-allowfrom=backup'
-      - '-listenip=0.0.0.0'
-      - '-allowGET=^(/v[0-9.]+)?/(version|containers/json|containers/[a-zA-Z0-9_.-]+/json|events|exec/[a-f0-9]+/json)$$'
-      - '-allowPOST=^(/v[0-9.]+)?/(containers/[a-zA-Z0-9_.-]+/(exec|stop|start)|exec/[a-f0-9]+/start)$$'
-    volumes: ['/var/run/docker.sock:/var/run/docker.sock:ro']
-    networks: [docker-socket]
-
   backup:
     image: {image}
-    environment:
-      DOCKER_HOST: tcp://socket-proxy:2375
     volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
       - ./backup.yml:/config/backup.yml:ro
       - ./restic-password:/run/secrets/restic-password:ro
       - uploads:/sources/uploads:ro
@@ -108,15 +95,11 @@ services:
       - ./restore:/restore
       - state:/state
       - cache:/cache
-    networks: [docker-socket, default]
 
 volumes:
   uploads: {{}}
   state: {{}}
   cache: {{}}
-networks:
-  docker-socket:
-    internal: true
 """
 
 CONFIG = """
@@ -162,9 +145,6 @@ class Stack:
     def exec(self, service: str, command: str) -> str:
         return self.compose("exec", "-T", service, "sh", "-c", command).stdout
 
-    def proxy_log(self) -> str:
-        return self.compose("logs", "--no-log-prefix", "socket-proxy").stdout
-
 
 def docker_available() -> bool:
     if shutil.which("docker") is None:
@@ -183,8 +163,7 @@ def stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Stack]:
     if not image_available():
         pytest.skip(f"the image {IMAGE} doesn't exist, build it with: docker build -t {IMAGE} .")
     directory = tmp_path_factory.mktemp("stack")
-    gid = Path("/var/run/docker.sock").stat().st_gid
-    (directory / "docker-compose.yml").write_text(COMPOSE.format(project=PROJECT, image=IMAGE, docker_gid=gid))
+    (directory / "docker-compose.yml").write_text(COMPOSE.format(project=PROJECT, image=IMAGE))
     (directory / "backup.yml").write_text(CONFIG)
     (directory / "restic-password").write_text("integration-test\n")
     (directory / "files").mkdir()

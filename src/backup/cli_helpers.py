@@ -1,13 +1,22 @@
-"""Commands that restic runs to get the data of a stdin backup (`--stdin-from-command`). Not for people: they write the
-data to stdout, and their exit code decides whether there is a snapshot."""
+"""Commands that other commands run: restic runs some to get the data of a stdin backup (`--stdin-from-command`), and
+the helper containers that read data run others. Not for people: they write the data to stdout, and their exit code
+decides whether there is a snapshot."""
 
 import argparse
+import os
+import signal
 import sqlite3
 import sys
-from collections.abc import Mapping
+import threading
+import time
+from collections.abc import Mapping, Sequence
+from types import FrameType
 from urllib.parse import quote
 
 from backup.docker.client import DockerSource, DockerUnavailableError
+from backup.helper import decode_payload, encode_payload, forwarded_env
+from backup.restic import ResticError, restic_restore
+from backup.restore import RESTORE_ERROR, RestoreError, plan_from_json, restore_in_place
 
 EXEC_FAILED = 125
 
@@ -19,6 +28,103 @@ def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]")
     run.add_argument("argv", nargs=argparse.REMAINDER)
     database = commands.add_parser("_sqlite", help=argparse.SUPPRESS)
     database.add_argument("path")
+    helper = commands.add_parser("_helper", help=argparse.SUPPRESS)
+    helper.add_argument("--forward-env", action="store_true")
+    helper.add_argument("--writable", action="store_true")
+    helper.add_argument("container")
+    helper.add_argument("argv", nargs=argparse.REMAINDER)
+    commands.add_parser("_entry", help=argparse.SUPPRESS)
+    apply = commands.add_parser("_apply_restore", help=argparse.SUPPRESS)
+    apply.add_argument("plan")
+
+
+def run_helper(container: str, command: list[str], *, forward_env: bool, writable: bool, env: Mapping[str, str]) -> int:
+    """Run a command in a helper container that has the mounts of `container`, with its output and exit code as ours.
+    The container is removed afterwards. Where the environment goes, see `backup.helper`."""
+    argv = command[1:] if command and command[0] == "--" else command
+    if not argv:
+        sys.stderr.write("no command to run\n")
+        return EXEC_FAILED
+    payload = encode_payload(argv, forwarded_env(env) if forward_env else {})
+    try:
+        source = DockerSource(env)
+    except DockerUnavailableError as error:
+        sys.stderr.write(f"can't reach Docker: {error}\n")
+        return EXEC_FAILED
+    created: list[str] = []
+    interrupted = threading.Event()
+
+    def stop_it() -> None:
+        # Like Ctrl-C: restic stops cleanly and removes its lock
+        try:
+            source.signal_helper(created[0], "SIGINT")
+        except Exception as error:
+            sys.stderr.write(f"can't stop the helper container: {error}\n")
+
+    def interrupt(_signum: int, _frame: FrameType | None) -> None:
+        interrupted.set()
+        if created:
+            stop_it()
+
+    def on_created(identifier: str) -> None:
+        created.append(identifier)
+        if interrupted.is_set():
+            stop_it()
+
+    signal.signal(signal.SIGINT, interrupt)
+    signal.signal(signal.SIGTERM, interrupt)
+    try:
+        return source.run_helper(
+            container, payload, sys.stdout.buffer, sys.stderr.buffer, on_created, writable=writable
+        )
+    except BrokenPipeError:
+        sys.stderr.write("the backup was stopped\n")
+        if created:
+            stop_it()
+    except Exception as error:
+        sys.stderr.write(f"can't run the command in a helper container for {container}: {error}\n")
+    finally:
+        source.close()
+    return EXEC_FAILED
+
+
+def run_entry() -> int:
+    """The start of a helper container: reads the command and its environment from the first line of stdin and becomes
+    that command, so it is the main process of the container and gets its signals."""
+    try:
+        argv, extra = decode_payload(sys.stdin.buffer.readline())
+    except ValueError as error:
+        sys.stderr.write(f"{error}\n")
+        return EXEC_FAILED
+    try:
+        os.execvpe(argv[0], argv, {**os.environ, **extra})  # noqa: S606
+    except OSError as error:
+        sys.stderr.write(f"can't run {argv[0]}: {error.strerror}\n")
+    return EXEC_FAILED
+
+
+def run_apply_restore(plan: str) -> int:
+    """Restore in place, in a helper container: restic restores into a staging folder, and when that worked the data is
+    swapped. Prints the number of files restored. The reason of a failure follows `RESTORE_ERROR`."""
+    last = [0.0]
+
+    def progress(fraction: float) -> None:
+        # About every 10 seconds, so a long restore shows it is alive
+        if time.monotonic() - last[0] >= 10:
+            last[0] = time.monotonic()
+            sys.stderr.write(f"  {fraction * 100:.0f}%\n")
+            sys.stderr.flush()
+
+    def restore(snapshot: str, folder: str, target: str, includes: Sequence[str]) -> int:
+        return restic_restore(os.environ, None, snapshot, folder, target, includes, progress)
+
+    try:
+        files = restore_in_place(plan_from_json(plan), restore)
+    except (ResticError, RestoreError, OSError, ValueError, KeyError) as error:
+        sys.stderr.write(f"{RESTORE_ERROR}{error}\n")
+        return 1
+    sys.stdout.write(f"{files}\n")
+    return 0
 
 
 def run_exec(container: str, user: str | None, command: list[str], env: Mapping[str, str]) -> int:

@@ -74,8 +74,9 @@ each other's backups. A repository is created the first time it is used. A copy 
 parameters of the primary, so both deduplicate alike.
 
 Snapshots use the host name `backup`, whatever the hostname of the container is, so they group and restore the same
-after the container is recreated or moved. They hold the paths as the backup container sees them
-(`/sources/uploads/...`).
+after the container is recreated or moved. They hold the paths as the backup container read them: the paths of the
+container that was backed up (`/var/www/uploads/...`) for data read in a helper container, and the ones of its own
+mounts (`/sources/uploads/...`) for data you mounted into it.
 
 ## Backends
 

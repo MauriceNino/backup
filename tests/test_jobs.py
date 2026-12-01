@@ -71,13 +71,38 @@ def test_invalid_enable_label_is_reported(make_config: ConfigFactory) -> None:
     assert "label backup.enable" in job.problems[0]
 
 
-def test_unmatched_mount_is_a_problem_with_the_line_to_add(make_config: ConfigFactory) -> None:
+def test_unmatched_mount_is_a_problem_with_the_line_to_add_when_mounts_are_manual(
+    make_config: ConfigFactory,
+) -> None:
+    other = Mount("volume", "/var/lib/db", "", "db", False)
+
+    [job] = jobs(make_config(env={"BACKUP_MOUNTS": "manual"}), [target("a", {"backup.enable": "true"}, (other,))])
+
+    assert not job.ok
+    assert "- db:/sources/db:ro" in job.problems[0]
+
+
+def test_unmatched_mount_is_read_in_a_helper_container_by_default(make_config: ConfigFactory) -> None:
     other = Mount("volume", "/var/lib/db", "", "db", False)
 
     [job] = jobs(make_config(), [target("a", {"backup.enable": "true"}, (other,))])
 
-    assert not job.ok
-    assert "- db:/sources/db:ro" in job.problems[0]
+    assert job.ok, job.problems
+    assert job.mounts is not None
+    assert job.mounts.helper == "id-a"
+    assert [(s.target_path, s.local_path) for s in job.mounts.sources] == [("/var/lib/db", "/var/lib/db")]
+
+
+def test_mounts_of_the_backup_container_are_used_when_they_have_all_the_data(make_config: ConfigFactory) -> None:
+    [job] = jobs(make_config(), [target("a", {"backup.enable": "true"}, (UPLOADS,))])
+
+    assert job.mounts is not None
+    assert job.mounts.helper is None
+
+
+def test_the_mounts_setting_is_read_from_the_environment(make_config: ConfigFactory) -> None:
+    assert make_config().mounts.value == "auto"
+    assert make_config(env={"BACKUP_MOUNTS": "manual"}).mounts.value == "manual"
 
 
 def test_dump_needs_no_mounts(make_config: ConfigFactory) -> None:

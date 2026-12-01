@@ -6,7 +6,7 @@ from typing import Annotated, cast
 from pydantic import BaseModel, BeforeValidator, ConfigDict
 
 from backup.config.keys import Layer, Value
-from backup.config.types import Mode, NotifyOn, OnError, RetentionType, Schedule, ScheduleType
+from backup.config.types import Mode, MountMode, NotifyOn, OnError, RetentionType, Schedule, ScheduleType
 
 
 def _stringify(raw: object) -> object:
@@ -75,6 +75,7 @@ class GlobalConfig:
     # Where the API listens (host and port), None when it is off. It always comes with a token.
     api_listen: Value[tuple[str, int] | None] = field(default_factory=lambda: Value(None, "built-in default"))
     api_token: Value[str | None] = field(default_factory=lambda: Value(None, "built-in default"))
+    mounts: Value[MountMode] = field(default_factory=lambda: Value("auto", "built-in default"))
 
     def location_names(self) -> list[str]:
         return list(self.locations)

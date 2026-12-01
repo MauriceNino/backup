@@ -5,8 +5,8 @@ description: Find a snapshot, browse its files and restore them, into a director
 
 Every backup is a restic snapshot. `backup snapshots` lists them, `backup files` browses one, and `backup restore` puts
 files back. All of them show and use the paths of the container that was backed up (`/var/www/uploads/...`), not the
-paths inside the backup container (`/sources/uploads/...`), and they all work through
-`docker compose exec backup cli ...`.
+paths inside the backup container (`/sources/uploads/...` when you mounted the data there yourself), and they all work
+through `docker compose exec backup cli ...`.
 
 ## Finding a snapshot
 
@@ -104,21 +104,26 @@ The command asks for a confirmation, and `--yes` skips it. If something fails af
 stopped and the message says so, since starting an app on half-restored data is worse than a stopped one.
 
 <Callout type="warn">
-  In place needs the Docker API to stop and start the container, which the socket proxy has to allow (see [Docker socket
-  proxy](socket-proxy#what-is-allowed)), and it needs the job to exist on this host. Only the container itself is
-  stopped: containers that depend on it keep running (`backup.stop.with` is not used for restores).
+  In place needs the Docker API to stop and start the container, and it needs the job to exist on this host. Only the
+  container itself is stopped: containers that depend on it keep running (`backup.stop.with` is not used for restores).
 </Callout>
 
-### Read-only and read-write mounts
+### Where the restore writes
 
-Mount the data read-only (`:ro`), which is what the examples do and the recommended setup: a backup container that can't
-write can't damage the data you are protecting, whatever goes wrong. An in-place restore is the one thing that needs
-write access, and it works either way:
+Backups only ever read the data. An in-place restore is the one thing that writes to it, and where it writes depends on
+how the backup container gets at the data (see [Reading the data](concepts#reading-the-data)):
 
-- **The mount is read-write.** The restore just runs (after its confirmation).
-- **The mount is read-only.** Nothing is touched. The command stops and prints a one-off command that does the same
-  restore in a container where the data is mounted a second time, writable. A dry run (`--dry-run`) says the same, so
-  you find out before you need it.
+- **In a helper container** (the default, when you didn't mount the data into the backup container). The swap runs in a
+  helper container with the mounts of the container that is restored, this time writable, and it is removed afterwards.
+  There is nothing to prepare. If the container itself mounts the data read-only, the restore refuses and suggests
+  `--to`.
+- **Through mounts of the backup container** (`BACKUP_MOUNTS=manual`, or when you mounted the data yourself). Mount the
+  data read-only (`:ro`), which is the recommended setup there: a backup container that can't write can't damage the
+  data you are protecting, whatever goes wrong. It works either way:
+  - **The mount is read-write.** The restore just runs (after its confirmation).
+  - **The mount is read-only.** Nothing is touched. The command stops and prints a one-off command that does the same
+    restore in a container where the data is mounted a second time, writable. A dry run (`--dry-run`) says the same, so
+    you find out before you need it.
 
 ```text
 The backup container mounts /sources/uploads read-only, so it can't restore into it. Run the restore in a one-off
@@ -130,8 +135,8 @@ container where the mounts are writable, from the folder of your Compose file:
 ```
 
 Run it as printed. A writable mount of the same data is preferred over a read-only one, which is why it works while the
-Compose file keeps its `:ro`. `--use-aliases` lets the socket proxy recognize the one-off container as the backup
-container. Nothing else changes: it uses the same configuration, state and repositories.
+Compose file keeps its `:ro`. `--use-aliases` gives the one-off container the name of the backup service. Nothing else
+changes: it uses the same configuration, state and repositories.
 
 <Callout>
   If the container itself mounts the data read-only, there is nothing to work around: an in-place restore refuses and
@@ -252,5 +257,6 @@ docker compose exec backup cli restic s3 snapshots
 ```
 
 `backup restic LOCATION ARGS...` runs restic with the repository and credentials of that location. Snapshots keep the
-paths of the backup container (`/sources/...`) there, and carry tags: `job:<name>` and
-`src:<backup path>=<container path>` for each folder, which is where the paths of the container come from.
+paths as the backup container read them there (`/var/www/uploads/...` for data read in a helper container,
+`/sources/...` for data you mounted into it), and carry tags: `job:<name>` and `src:<backup path>=<container path>` for
+each folder, which is where the paths of the container come from.

@@ -127,6 +127,7 @@ def render_global(config: GlobalConfig, style: Style | None = None) -> str:
         [
             _row("concurrency", config.concurrency),
             _row("include_stopped", config.include_stopped, str(config.include_stopped.value).lower()),
+            _row("mounts", config.mounts),
             _row("state_dir", config.state_dir),
             _row("overdue_factor", config.overdue_factor),
             *(
@@ -210,7 +211,13 @@ def render_job(job: Job, style: Style | None = None) -> str:
             lines.append("    " + style.paint("data", BOLD))
             lines += table(
                 [
-                    (s.target_path, f"-> {s.local_path}", "(writable)" if s.writable else "(read-only)")
+                    (
+                        s.target_path,
+                        # Read in a helper container that has the mounts of the container: no path of our own
+                        "-> in a helper container" if job.mounts.helper else f"-> {s.local_path}",
+                        # A helper container only writes for a restore in place
+                        "(writable)" if s.writable and not job.mounts.helper else "(read-only)",
+                    )
                     for s in job.mounts.sources
                 ],
                 indent=6,

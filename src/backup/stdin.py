@@ -12,6 +12,7 @@ import sys
 from dataclasses import dataclass
 
 from backup.errors import ConfigError
+from backup.helper import helper_argv
 from backup.restic import job_tag
 from backup.snapshots import source_tag, stdin_tag
 
@@ -71,9 +72,11 @@ def plan_stdin(
     command: str | None,
     sqlite_local: str | None,
     extension: str | None = None,
+    helper: str | None = None,
 ) -> StdinPlan:
     """`preset` is `mariadb`, `postgres`, `sqlite:<path>` and so on, `command` the custom command. For sqlite,
-    `sqlite_local` is where the backup container sees the database. `extension` is the one the user set, if any."""
+    `sqlite_local` is where the backup container sees the database, or the container `helper` when the database is read
+    in a helper container with its mounts. `extension` is the one the user set, if any."""
     tags = [job_tag(job)]
     if command is not None:
         if container is None:
@@ -88,9 +91,10 @@ def plan_stdin(
             raise ConfigError(f"{target} isn't mounted into the backup container")
         # Stored under its own name, so that restoring it puts it back where it was
         filename = f"/{posixpath.basename(target)}"
+        reader = (sys.executable, "-m", "backup", "_sqlite", sqlite_local)
         return StdinPlan(
             "sqlite",
-            (sys.executable, "-m", "backup", "_sqlite", sqlite_local),
+            (*helper_argv(helper), *reader) if helper else reader,
             filename,
             (*tags, stdin_tag("sqlite"), source_tag(filename, target)),
         )

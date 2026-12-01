@@ -6,23 +6,33 @@ container that was (`/var/www/uploads`). A restore works folder by folder: each 
 `snapshot:folder` into the matching place, so the result has the paths of the container.
 """
 
+import json
 import logging
 import os
 import posixpath
 import re
 import shutil
+import signal
+import subprocess
+import sys
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 
+from backup.helper import helper_argv
 from backup.mounts import Source
 from backup.snapshots import SnapshotInfo
 
 log = logging.getLogger("backup")
 
 _GLOB = re.compile(r"([*?\[\]\\])")
+_PROGRESS = re.compile(r"\s*\d+%\s*")
 KEPT_PREFIX = ".before-restore-"
 STAGING_PREFIX = ".restore-"
 DATABASE_COMPANIONS = ("-wal", "-shm", "-journal")
+# What `backup _apply_restore` prints in front of the reason when the restore in a helper container fails
+RESTORE_ERROR = "RESTORE-ERROR: "
 
 
 class RestoreError(Exception):
@@ -251,6 +261,112 @@ def _swap_part(item: RestoreItem, part: str, staging: str, plan: RestorePlan) ->
                     _discard(companion)
     os.makedirs(os.path.dirname(live), exist_ok=True)
     os.rename(new, live)
+
+
+def plan_to_json(plan: RestorePlan) -> str:
+    """What `restore_in_place` needs of a plan, for running it in a helper container."""
+    return json.dumps(
+        {
+            "snapshot": plan.snapshot.id,
+            "stamp": plan.stamp,
+            "keep": plan.keep,
+            "items": [
+                {
+                    "target_path": item.target_path,
+                    "folder": item.folder,
+                    "parts": list(item.parts),
+                    "destination": item.destination,
+                    "database": item.database,
+                }
+                for item in plan.items
+            ],
+        }
+    )
+
+
+def plan_from_json(text: str) -> RestorePlan:
+    """The plan `plan_to_json` made, in place and without the details of the snapshot that only the caller needs."""
+    data = json.loads(text)
+    snapshot = SnapshotInfo(str(data["snapshot"]), datetime.now().astimezone(), (), (), None, "")
+    items = tuple(
+        RestoreItem(
+            str(item["target_path"]),
+            str(item["folder"]),
+            tuple(str(part) for part in item["parts"]),
+            str(item["destination"]),
+            None,
+            bool(item["database"]),
+        )
+        for item in data["items"]
+    )
+    return RestorePlan(snapshot, items, True, str(data["stamp"]), bool(data["keep"]))
+
+
+def restore_in_helper(plan: RestorePlan, helper: str, env: Mapping[str, str], cancel: threading.Event) -> int:
+    """`restore_in_place`, run in a helper container that has the (writable) mounts of the container `helper`. The
+    destinations of the plan are paths of that container, which is where the helper sees them. `env` is the environment
+    of the process that starts the helper: the credentials of the repository, and how to reach Docker."""
+    argv = [
+        *helper_argv(helper, forward_env=True, writable=True),
+        sys.executable,
+        "-m",
+        "backup",
+        "_apply_restore",
+        plan_to_json(plan),
+    ]
+    try:
+        process = subprocess.Popen(  # noqa: S603
+            argv,
+            env=dict(env),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+        )
+    except OSError as error:
+        raise RestoreError(f"can't start the helper container: {error.strerror}") from None
+    assert process.stdout is not None
+    assert process.stderr is not None
+    reasons: list[str] = []
+    others: list[str] = []
+    counts: list[str] = []
+
+    def read_stdout() -> None:
+        assert process.stdout is not None
+        counts.extend(line.strip() for line in process.stdout if line.strip())
+
+    def read_stderr() -> None:
+        assert process.stderr is not None
+        for raw in process.stderr:
+            line = raw.rstrip("\n")
+            if line.startswith(RESTORE_ERROR):
+                reasons.append(line[len(RESTORE_ERROR) :])
+            elif _PROGRESS.fullmatch(line):
+                sys.stderr.write(line + "\n")
+                sys.stderr.flush()
+            elif line.strip():
+                others.append(line.strip())
+
+    readers = [threading.Thread(target=read_stdout, daemon=True), threading.Thread(target=read_stderr, daemon=True)]
+    for reader in readers:
+        reader.start()
+    interrupted = False
+    while True:
+        try:
+            code = process.wait(timeout=0.2)
+            break
+        except subprocess.TimeoutExpired:
+            if cancel.is_set() and not interrupted:
+                interrupted = True
+                process.send_signal(signal.SIGINT)
+    for reader in readers:
+        reader.join()
+    if code != 0:
+        raise RestoreError(
+            reasons[-1] if reasons else "; ".join(others[-3:]) or f"the helper container failed ({code})"
+        )
+    return int(counts[-1]) if counts and counts[-1].isdigit() else 0
 
 
 def restore_in_place(plan: RestorePlan, restore: RestoreFunction) -> int:

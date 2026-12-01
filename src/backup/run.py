@@ -196,7 +196,7 @@ class JobRunner:
         self._stopped = StoppedStore(state.directory.parent)
         self._environ = dict(os.environ if environ is None else environ)
         self._repo_factory: RepoFactory = repo_factory or (lambda name, loc: Repository(name, loc, cancel))
-        # What the helper that runs the command needs to reach Docker, like the socket proxy
+        # What the helper that runs the command needs to reach Docker (`DOCKER_HOST` and the like)
         self._docker_env = {k: v for k, v in self._environ.items() if k.startswith("DOCKER_")}
 
     def _repo(self, name: str) -> Repo:
@@ -463,6 +463,7 @@ class JobRunner:
                     settings.stdin_command.value if settings.stdin_command else None,
                     paths[0] if paths else None,
                     settings.stdin_extension.value if settings.stdin_extension else None,
+                    job.mounts.helper,
                 )
                 if stdin.kind != "sqlite" and not (job.target and job.target.running):
                     raise ConfigError(
@@ -483,7 +484,10 @@ class JobRunner:
                     log.info("[%s] backing up from stdin (%s) to %s", name, stdin.kind, location.name)
                     saved = repo.backup_command(stdin.argv, stdin.filename, stdin.tags, self._docker_env)
                 else:
-                    saved = repo.backup_paths(paths, excludes, tags)
+                    helper = job.mounts.helper
+                    saved = repo.backup_paths(
+                        paths, excludes, tags, helper=helper, env=self._docker_env if helper else None
+                    )
             except ResticError as error:
                 progress.done(location, error="interrupted" if self._cancel.is_set() else str(error))
                 continue

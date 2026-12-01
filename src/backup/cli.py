@@ -159,6 +159,8 @@ def cmd_serve(env: Mapping[str, str]) -> int:
     state = StateStore(config.state_dir.value)
     # A run that was cut short (the container crashed, the host lost power) may have left containers stopped
     recover(source, StoppedStore(config.state_dir.value))
+    # The same for the helper containers of a run that was cut short
+    source.remove_helpers()
     runner = JobRunner(
         config, state, in_container=source.exec, cancel=stop, containers=source, reporter=_reporter(config)
     )
@@ -353,6 +355,14 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None
             return cli_helpers.run_exec(args.container, args.user, args.argv, env)
         case "_sqlite":
             return cli_helpers.run_sqlite(args.path)
+        case "_helper":
+            return cli_helpers.run_helper(
+                args.container, args.argv, forward_env=args.forward_env, writable=args.writable, env=env
+            )
+        case "_entry":
+            return cli_helpers.run_entry()
+        case "_apply_restore":
+            return cli_helpers.run_apply_restore(args.plan)
         case "snapshots" | "files" | "diff" | "restore" | "forget-job" | "restic":
             return cmd_data(args.command, args, env)
         case "healthcheck":

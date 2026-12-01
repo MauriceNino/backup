@@ -223,7 +223,7 @@ class TestReadOnlyRestore:
             name="shop",
             target=SimpleNamespace(name="shop-app-1", running=True),
             problems=(),
-            mounts=SimpleNamespace(sources=(source,)),
+            mounts=SimpleNamespace(sources=(source,), helper=None),
             settings=object(),
         )
         monkeypatch.setattr(cli_data, "_own_service", lambda _d: "backups")

@@ -31,7 +31,7 @@ def prepare(example: Path, target: Path) -> str:
         flags=re.MULTILINE,
     )
     text = re.sub(
-        r"group_add:\n(?:\s+#[^\n]*\n)?\s+- '[^\n]*'",
+        r"group_add:\n\s+- '[^\n]*'",
         f"group_add:\n      - '{Path('/var/run/docker.sock').stat().st_gid}'",
         text,
     )

@@ -1,8 +1,11 @@
 """Match the mounts of a target to the mounts of the backup container, so the backup can read the data.
 
-The backup container mounts the data of its targets read-only, anywhere it likes (`/sources/<anything>` is only a
-convention). A target mount belongs to one of its own mounts when it is the same volume, or the same directory on the
-host, or a directory inside a bind mount of a parent directory.
+The backup container can mount the data of its targets itself, read-only, anywhere it likes (`/sources/<anything>` is
+only a convention). A target mount belongs to one of its own mounts when it is the same volume, or the same directory on
+the host, or a directory inside a bind mount of a parent directory.
+
+Without those mounts (and unless `BACKUP_MOUNTS=manual`), the data is read in a helper container that has the mounts of
+the target (`--volumes-from`). It sees them where the target does, so the paths of the target are the paths it reads.
 """
 
 import posixpath
@@ -30,6 +33,9 @@ class Source:
 class MountPlan:
     sources: tuple[Source, ...]
     problems: tuple[str, ...]
+    # The container whose mounts a helper container takes over to read the data. None when the backup container reads
+    # the data through its own mounts.
+    helper: str | None = None
 
 
 def _within(path: str, base: str) -> str | None:
@@ -76,8 +82,62 @@ def suggest_mount(target_mount: Mount) -> str:
     return f"- {target_mount.source}:/sources/{folder}:ro"
 
 
-def plan_mounts(target_mounts: Sequence[Mount], own_mounts: Sequence[Mount], paths: Sequence[str] | None) -> MountPlan:
-    """`paths` are paths inside the target. None selects the root of every mount of the target."""
+def _same_data(a: Mount, b: Mount) -> bool:
+    if a.kind != b.kind:
+        return False
+    return a.name == b.name if a.kind == "volume" else a.source == b.source
+
+
+def _clashes(target_mounts: Sequence[Mount], own_mounts: Sequence[Mount]) -> list[str]:
+    """Where the target and the backup container mount different data at the same place (or one inside the other). A
+    helper container has the mounts of both, so one would hide the other."""
+    found: list[str] = []
+    for mount in target_mounts:
+        for own in own_mounts:
+            if mount.destination == own.destination and _same_data(mount, own):
+                continue
+            if _within(mount.destination, own.destination) is not None or (
+                _within(own.destination, mount.destination) is not None
+            ):
+                found.append(mount.destination)
+                break
+    return found
+
+
+def _through_helper(
+    requests: Sequence[tuple[str, Mount]],
+    target_mounts: Sequence[Mount],
+    own_mounts: Sequence[Mount],
+    problems: list[str],
+    helper: str,
+) -> MountPlan:
+    clashes = _clashes(target_mounts, own_mounts)
+    if clashes:
+        lines = dict.fromkeys(suggest_mount(mount) for _, mount in requests)
+        problems.append(
+            f"{', '.join(clashes)} is also a mount of the backup container, for other data, so a helper container "
+            "can't read the data of this container. Add this to the volumes of the backup container instead: "
+            + " ".join(lines)
+        )
+        return MountPlan((), tuple(problems))
+    sources = tuple(
+        Source(path, path, mount, writable=not mount.read_only, target_read_only=mount.read_only)
+        for path, mount in requests
+    )
+    return MountPlan(sources, tuple(problems), helper)
+
+
+def plan_mounts(
+    target_mounts: Sequence[Mount],
+    own_mounts: Sequence[Mount],
+    paths: Sequence[str] | None,
+    helper: str | None = None,
+) -> MountPlan:
+    """`paths` are paths inside the target. None selects the root of every mount of the target.
+
+    `helper` is the container whose mounts a helper container takes over (the target). With it, data that the backup
+    container doesn't mount itself is read that way, without it that is a problem (`BACKUP_MOUNTS=manual`). When the
+    backup container mounts all of the data, it is read through those mounts either way."""
     sources: list[Source] = []
     problems: list[str] = []
 
@@ -97,9 +157,12 @@ def plan_mounts(target_mounts: Sequence[Mount], own_mounts: Sequence[Mount], pat
                 continue
             requests.append((path, max(covering, key=lambda m: len(m.destination))))
 
+    located = [(path, target_mount, _find_local(target_mount, own_mounts)) for path, target_mount in requests]
+    if helper is not None and any(found is None for _, _, found in located):
+        return _through_helper(requests, target_mounts, own_mounts, problems, helper)
+
     missing: set[str] = set()
-    for path, target_mount in requests:
-        found = _find_local(target_mount, own_mounts)
+    for path, target_mount, found in located:
         if found is None:
             line = suggest_mount(target_mount)
             if line not in missing:

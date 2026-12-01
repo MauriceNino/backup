@@ -19,7 +19,8 @@ labels: what to back up, when, where to, and what to run before and after. Backu
   [job defaults](./configuration.mdx#job-defaults): the database hourly, a file share nightly.
 - **Any Docker Compose setup.** Web apps, databases, home lab services or game servers. Everything a container needs is
   spelled out in its [labels](./labels.mdx), nothing depends on a particular image.
-- **Works behind a [Docker socket proxy](./socket-proxy.mdx)** with a strict allowlist.
+- **[Security](./security.mdx) you can choose.** Helper containers read the data, or you mount it yourself and lock the
+  backup container down.
 
 <Callout type="warn">
   This project is under development and nothing is released yet. These docs only describe what already exists.

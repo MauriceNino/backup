@@ -6,12 +6,12 @@ description: The environment variables of the backup container, and the optional
 The backup container is configured with environment variables and the labels of your containers. Three variables hold
 YAML, one for each part of the configuration, and four settings are plain variables:
 
-| Variable                                                                                    | Holds                                                                                                            |
-| ------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `BACKUP_LOCATIONS`                                                                          | The [locations](#locations): where backups go, as a map of name to its keys.                                     |
-| `BACKUP_JOBS`                                                                               | The [job defaults](#job-defaults) and [jobs](#jobs-for-containers-without-labels) for containers without labels. |
-| `BACKUP_NOTIFICATIONS`                                                                      | The [notifications](notifications): `urls`, `urls_file` and `on`.                                                |
-| `BACKUP_CONCURRENCY`, `BACKUP_INCLUDE_STOPPED`, `BACKUP_STATE_DIR`, `BACKUP_OVERDUE_FACTOR` | The [other settings](#other-settings).                                                                           |
+| Variable                                                                                                     | Holds                                                                                                            |
+| ------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
+| `BACKUP_LOCATIONS`                                                                                           | The [locations](#locations): where backups go, as a map of name to its keys.                                     |
+| `BACKUP_JOBS`                                                                                                | The [job defaults](#job-defaults) and [jobs](#jobs-for-containers-without-labels) for containers without labels. |
+| `BACKUP_NOTIFICATIONS`                                                                                       | The [notifications](notifications): `urls`, `urls_file` and `on`.                                                |
+| `BACKUP_CONCURRENCY`, `BACKUP_INCLUDE_STOPPED`, `BACKUP_MOUNTS`, `BACKUP_STATE_DIR`, `BACKUP_OVERDUE_FACTOR` | The [other settings](#other-settings).                                                                           |
 
 ```yaml title="docker-compose.yml"
 backup:
@@ -124,7 +124,7 @@ and `BACKUP_NOTIFICATIONS_FILE` are a configuration error. Secrets are files tha
 Trailing newlines are removed from the files, and an unreadable file is an error that names the location and the key.
 The `ping` URL of a job has no file key. Set it with a label on the container instead.
 
-The four plain settings below accept a `_FILE` variant that reads the value from a file, like `BACKUP_STATE_DIR_FILE`.
+The five plain settings below accept a `_FILE` variant that reads the value from a file, like `BACKUP_STATE_DIR_FILE`.
 
 `backup config` never prints secrets: passwords, `env` values (also the ones from `env_files`), notification and ping
 URLs are masked, and so is the password in a repository URL like `rest:https://user:secret@host/`. The paths of the
@@ -135,15 +135,16 @@ files aren't secret and are shown.
 These stay plain variables, and are also top-level keys of the [configuration file](#the-configuration-file). Each also
 has a `_FILE` variant.
 
-| Variable                 | YAML key          | Meaning                                                                              |
-| ------------------------ | ----------------- | ------------------------------------------------------------------------------------ |
-| `BACKUP_CONCURRENCY`     | `concurrency`     | Jobs that run in parallel. Default `1`.                                              |
-| `BACKUP_INCLUDE_STOPPED` | `include_stopped` | Also back up containers that aren't running. Default `false`.                        |
-| `BACKUP_STATE_DIR`       | `state_dir`       | Where the state of the jobs is kept. Default `/state`.                               |
-| `BACKUP_OVERDUE_FACTOR`  | `overdue_factor`  | How many intervals a job may be late before the health check fails. Default `2`.     |
-| `BACKUP_CONFIG`          | -                 | Path of the YAML file. Default `/config/backup.yml`.                                 |
-| `BACKUP_API_LISTEN`      | -                 | Address of the [API](api), like `:8080`. Without it there is no API.                 |
-| `BACKUP_API_TOKEN`       | -                 | The token of the [API](api), required with the address. Use `BACKUP_API_TOKEN_FILE`. |
+| Variable                 | YAML key          | Meaning                                                                                |
+| ------------------------ | ----------------- | -------------------------------------------------------------------------------------- |
+| `BACKUP_CONCURRENCY`     | `concurrency`     | Jobs that run in parallel. Default `1`.                                                |
+| `BACKUP_INCLUDE_STOPPED` | `include_stopped` | Also back up containers that aren't running. Default `false`.                          |
+| `BACKUP_MOUNTS`          | `mounts`          | `auto` or `manual`, see [Reading the data](concepts#reading-the-data). Default `auto`. |
+| `BACKUP_STATE_DIR`       | `state_dir`       | Where the state of the jobs is kept. Default `/state`.                                 |
+| `BACKUP_OVERDUE_FACTOR`  | `overdue_factor`  | How many intervals a job may be late before the health check fails. Default `2`.       |
+| `BACKUP_CONFIG`          | -                 | Path of the YAML file. Default `/config/backup.yml`.                                   |
+| `BACKUP_API_LISTEN`      | -                 | Address of the [API](api), like `:8080`. Without it there is no API.                   |
+| `BACKUP_API_TOKEN`       | -                 | The token of the [API](api), required with the address. Use `BACKUP_API_TOKEN_FILE`.   |
 
 An unknown `BACKUP_*` variable is reported as a warning by `backup config`.
 

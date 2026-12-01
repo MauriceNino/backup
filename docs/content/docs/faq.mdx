@@ -16,12 +16,13 @@ and the same passwords, and the repositories are picked up where they are: snaps
 continue. To get the data back, see [a new host](restore#a-new-host-disaster-recovery). The state volume isn't needed,
 it only holds the results of the last runs.
 
-## Why do I have to mount the data into the backup container?
+## Do I have to mount the data into the backup container?
 
-Reading the data of another container needs either a mount, or a helper container created with `--volumes-from`.
-Creating containers needs rights that are root on the host, and the whole point of the [socket proxy](socket-proxy) is
-that the backup container doesn't have them. An explicit mount is one line, can be read-only, and the backup container
-tells you the exact line when one is missing.
+No. A short-lived helper container with the mounts of the container that is backed up (`--volumes-from`) reads the data
+for each run, see [Reading the data](concepts#reading-the-data). Creating containers needs rights that are root on the
+host. If you don't want to allow that (see [Security](security)), set `BACKUP_MOUNTS=manual` and mount the data into the
+backup container yourself, read-only. That is one line per volume, and the backup container tells you the exact line
+when one is missing.
 
 ## Can I back up a container's own file system?
 
@@ -37,7 +38,7 @@ back up the files while the app is stopped. See the [`vaultwarden` example](exam
 
 - **[stack-back](https://github.com/lawndoc/stack-back):** also restic and labels on containers. Compared to it, this
   tool has several locations with their own retention and schedule, hooks in the middle of the run, restores with the
-  paths of the container, notifications and a health check, and works behind a restricted socket proxy.
+  paths of the container, notifications and a health check, and can run locked down with the data mounted by hand.
 - **[offen/docker-volume-backup](https://github.com/offen/docker-volume-backup):** archives (tar) of volumes, one backup
   container per set of volumes, no deduplication or encryption by restic. Good for simple, small setups.
 - **[resticker](https://github.com/djmaze/resticker):** restic on a cron schedule for the paths you mount into it. No
