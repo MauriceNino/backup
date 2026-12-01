@@ -1,11 +1,10 @@
 ---
 title: Locations
-description: Back up to several places, with a mode, retention and schedule for each
+description: Back up to a local disk and a remote location, like S3
 ---
 
-A **location** is a restic repository with its credentials. A job backs up to one or more of them, so one failing disk,
-provider or account doesn't take all backups with it. Locations are defined on the backup container only, see
-[YAML and environment reference](configuration#locations) for all settings.
+A location is a restic repository. One location protects against deleted files; a second one somewhere else protects
+against a dead disk or a lost host. A good setup is a local disk for fast restores plus a remote location.
 
 ```yaml title="docker-compose.yml"
 backup:
@@ -27,63 +26,38 @@ backup:
         locations: [local, s3]
 ```
 
-The examples on this page are the contents of `BACKUP_LOCATIONS` (or of `locations:` in a configuration file).
-Containers choose from the defined locations with `backup.locations`. The first one of a job is its **primary**.
+Every job now backs up to `local`, then copies the snapshot to `s3`. The first location of a job is its **primary**: the
+one that is backed up to directly, and that restores read from. A repository is created the first time it's used.
 
-## Modes
+A container can pick its own locations with `backup.locations: local`.
 
-Every location that isn't the primary has a mode, set on the location and changeable per job with
-`backup.mode.<location>`:
+## Copy or direct
 
-| Mode             | What happens                                                                                                                                                                                             |
-| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `copy` (default) | The job is backed up once, to the primary. Then the snapshot is copied to this location with `restic copy`, after the `post` hooks. The data is read once and the quiet window of the hooks stays short. |
-| `direct`         | The job is backed up to this location separately, inside the same `pre` and `post` hooks. It doesn't depend on the primary, but the data is read again and the window gets longer.                       |
+By default, the other locations get a **copy** of the primary's snapshot. The data is read only once, and the copy
+happens after the `post` hooks, so the app isn't paused for the upload.
 
-The primary is always `direct`.
-
-A copy depends on the primary: if the primary can't be written, nothing new is saved there and nothing is copied. A
-failed copy is not lost: the next run copies every snapshot of the job that the location is missing.
+With `mode: direct` on the location (or `backup.mode.s3: direct` on a container), the job is backed up to it separately
+instead. It doesn't depend on the primary, but the data is read twice.
 
 <Callout type="warn">
-  `restic copy` reads the source and writes the target with one set of credentials. Two locations on the same kind of
-  backend with different credentials (two S3 accounts, for example) can't be a copy of each other. `backup jobs` reports
-  this, and the fix is `backup.mode.<location>=direct` for that job, or `mode: direct` on the location.
+  A copy reads and writes with one set of credentials, so two locations on the same kind of backend with different
+  credentials (two S3 accounts, for example) can't copy. `backup jobs` says so; use `mode: direct` for one of them.
 </Callout>
 
-## When a location fails
+## When a remote location is down
 
-A location that can't be reached or written is `failure` or only `warning`, chosen with `on_error` on the location or
-`backup.on-error.<location>` on a job:
+By default a failing location fails the run. With `on_error: warn` on the location (or `backup.on-error.s3: warn`), it
+only makes the run a warning, and the other locations are saved as usual. A missed copy is caught up on the next run.
 
-- `fail` (default): the run fails.
-- `warn`: the run is a warning. `[when=failure]` hooks don't run for it, `[when=warning]` hooks do, and it is shown in
-  `backup jobs` and in the log.
-
-The primary can't be a warning: if it fails, the run fails. A location that fails doesn't stop the others, and the
-retention is still applied on the locations that were saved.
-
-A location that doesn't answer is given 60 seconds on the first look, so one unreachable server can't hold up a run, its
-hooks and the other locations for long.
-
-## Shared repositories
-
-There is one repository per location, shared by all jobs, which is where deduplication across jobs comes from. Snapshots
-are tagged `job:<name>`, and the retention of a job only ever touches the snapshots with its tag, so jobs don't prune
-each other's backups. A repository is created the first time it is used. A copy target is created with the chunker
-parameters of the primary, so both deduplicate alike.
-
-Snapshots use the host name `backup`, whatever the hostname of the container is, so they group and restore the same
-after the container is recreated or moved. They hold the paths as the backup container read them: the paths of the
-container that was backed up (`/var/www/uploads/...`) for data read in a helper container, and the ones of its own
-mounts (`/sources/uploads/...`) for data you mounted into it.
+To upload less often than you back up, give the location its own [schedule](./schedules.mdx#per-location-schedules).
 
 ## Backends
 
-The repository is anything restic supports. Credentials go in `env` of the location, which is only passed to restic for
-that location. Use `env_files` for secrets that shouldn't sit in the Compose file, see [Secrets](configuration#secrets).
+Credentials go in `env` of the location, and secrets in `env_files` (a map of variable to file). Only restic sees them,
+and only for that location.
 
-### Local directory
+<Tabs items={['Local directory', 'S3', 'Backblaze B2', 'SFTP', 'REST server', 'rclone']}>
+<Tab value="Local directory">
 
 ```yaml
 local:
@@ -91,10 +65,7 @@ local:
   password_file: /run/secrets/restic-password
 ```
 
-Mount a directory or volume at `/repos/local` without `:ro`. Put it on another disk than the data, or it protects
-against less than you think. There are two ways to do that.
-
-A bind mount of a path on the other disk. You see the files on the host and can copy them off-site with `rsync`:
+Mount a directory at `/repos/local`, ideally on another disk than the data:
 
 ```yaml
 services:
@@ -103,28 +74,11 @@ services:
       - /mnt/backup-disk/repos:/repos/local
 ```
 
-Or a named volume that points at that path, which keeps the Compose file the same as with a plain volume:
+The directory has to exist before you start. The examples use a named volume (`backup-local:/repos/local`) so they run
+anywhere, but that lives on the same disk as your data.
 
-```yaml
-services:
-  backup:
-    volumes:
-      - backup-local:/repos/local
-
-volumes:
-  backup-local:
-    driver: local
-    driver_opts:
-      type: none
-      o: bind
-      device: /mnt/backup-disk/repos
-```
-
-Docker doesn't create the directory in either case, so it has to exist before you start. The examples use a plain named
-volume (`backup-local:`) so they run anywhere, but that lives under `/var/lib/docker` on the same disk as the data. A
-volume with `driver_opts` can also mount a network share, for example `type: nfs` with `o: addr=nas.local,rw`.
-
-### S3 and compatible services
+</Tab>
+<Tab value="S3">
 
 ```yaml
 s3:
@@ -136,22 +90,11 @@ s3:
     AWS_SECRET_ACCESS_KEY: /run/secrets/aws-secret
 ```
 
-For MinIO and others use their endpoint, `s3:http://minio:9000/backups`. A bucket that doesn't exist yet is created
-together with the repository.
+For MinIO and other S3-compatible services, use their endpoint: `s3:http://minio:9000/backups`. A missing bucket is
+created.
 
-### REST server
-
-```yaml
-rest:
-  repository: rest:http://rest-server:8000/my-project
-  password_file: /run/secrets/restic-password
-```
-
-For a server with a login, `rest:https://user:password@host:8000/path` works. The password in the URL is hidden by
-`backup config`. For a login that is a secret, use the `RESTIC_REST_USERNAME` and `RESTIC_REST_PASSWORD` variables in
-`env` and `env_files` instead of putting them in the URL.
-
-### Backblaze B2
+</Tab>
+<Tab value="Backblaze B2">
 
 ```yaml
 b2:
@@ -163,7 +106,8 @@ b2:
     B2_ACCOUNT_KEY: /run/secrets/b2-key
 ```
 
-### SFTP
+</Tab>
+<Tab value="SFTP">
 
 ```yaml
 sftp:
@@ -171,10 +115,22 @@ sftp:
   password_file: /run/secrets/restic-password
 ```
 
-The image has an SSH client. restic runs `ssh` as root, so mount the key and the `known_hosts` file of the target at
-`/root/.ssh`, read-only, with the permissions ssh insists on (`0600` for the key).
+Mount the SSH key and `known_hosts` at `/root/.ssh`, read-only, with the key at mode `0600`.
 
-### Anything rclone supports
+</Tab>
+<Tab value="REST server">
+
+```yaml
+rest:
+  repository: rest:http://rest-server:8000/my-project
+  password_file: /run/secrets/restic-password
+  env_files:
+    RESTIC_REST_USERNAME: /run/secrets/rest-user
+    RESTIC_REST_PASSWORD: /run/secrets/rest-password
+```
+
+</Tab>
+<Tab value="rclone">
 
 ```yaml
 drive:
@@ -185,12 +141,35 @@ drive:
     RCLONE_CONFIG_GDRIVE_TOKEN: '{"access_token": ...}'
 ```
 
-The image includes rclone. Configure the remote with `RCLONE_CONFIG_<REMOTE>_*` variables, or mount an `rclone.conf` and
-point `RCLONE_CONFIG` at it in `env`.
+The image includes rclone, which reaches over 70 storage services that restic doesn't support itself. Common ones:
 
-## Choosing locations
+| Service            | `type`     | Setup                                               |
+| ------------------ | ---------- | --------------------------------------------------- |
+| Google Drive       | `drive`    | [rclone.org/drive](https://rclone.org/drive/)       |
+| Microsoft OneDrive | `onedrive` | [rclone.org/onedrive](https://rclone.org/onedrive/) |
+| Dropbox            | `dropbox`  | [rclone.org/dropbox](https://rclone.org/dropbox/)   |
+| pCloud             | `pcloud`   | [rclone.org/pcloud](https://rclone.org/pcloud/)     |
+| MEGA               | `mega`     | [rclone.org/mega](https://rclone.org/mega/)         |
 
-A sensible default is two places that fail in different ways: a local disk for fast restores, and a remote one for the
-day the host is gone. With the job defaults above, the local disk is the primary (so a restore needs no internet), the
-remote is a copy (so nothing is read twice and the hooks are done in seconds), and the remote can be served on a slower
-[schedule](schedules#per-location-schedules).
+The [rclone overview](https://rclone.org/overview/) lists every service, and each one's page lists the options it needs.
+
+Configure the remote with [`RCLONE_CONFIG_<REMOTE>_<OPTION>` variables](https://rclone.org/docs/#environment-variables)
+in `env`, as above, or mount an `rclone.conf` and point `RCLONE_CONFIG` at it. Services that sign in through a browser,
+like Google Drive or OneDrive, need a token: create it with `rclone authorize` on a computer with a browser, see
+[remote setup](https://rclone.org/remote_setup/).
+
+</Tab>
+</Tabs>
+
+All keys of a location are listed in the [configuration reference](./configuration.mdx#locations).
+
+<Accordions>
+<Accordion title="Details">
+
+- With a single location, jobs use it without naming it. With several, set `locations` in the job defaults.
+- The primary is always backed up directly and its failures always fail the run, whatever its `mode` and `on_error` say.
+- restic doesn't see the environment of the backup container, only the `env` of the location. An `AWS_ACCESS_KEY_ID` set
+  on the backup container itself isn't used.
+
+</Accordion>
+</Accordions>

@@ -10,3 +10,79 @@ html > body[data-scroll-locked] {
   margin-right: 0px !important;
   --removed-body-scroll-bar-size: 0px !important;
 }
+
+/* Home page */
+.home-display {
+  font-family: var(--font-display), var(--font-sans, sans-serif);
+  font-stretch: 88%;
+}
+
+/* The timeline: a playhead sweeps the day once, and each snapshot appears as it passes */
+@keyframes home-sweep {
+  from {
+    left: 0%;
+    opacity: 1;
+  }
+  95% {
+    opacity: 1;
+  }
+  to {
+    left: 100%;
+    opacity: 0;
+  }
+}
+
+@keyframes home-mark {
+  from {
+    opacity: 0;
+    transform: scaleY(0.2);
+  }
+  to {
+    opacity: 1;
+    transform: scaleY(1);
+  }
+}
+
+.home-playhead {
+  left: 100%;
+  opacity: 0;
+  animation: home-sweep 5s linear 0.4s both;
+}
+
+.home-mark {
+  animation: home-mark 0.4s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  animation-delay: calc(var(--at) * 5s + 0.4s);
+}
+
+/* A stopped container: the bar grows while the playhead passes it */
+@keyframes home-stop {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+
+.home-stop {
+  transform-origin: left;
+  animation: home-stop linear both;
+  animation-duration: calc(var(--length) * 5s);
+  animation-delay: calc(var(--from) * 5s + 0.4s);
+}
+
+/* The copy arrives a moment after its snapshot */
+.home-mark-copy {
+  animation-delay: calc(var(--at) * 5s + 0.65s);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .home-playhead {
+    display: none;
+  }
+
+  .home-mark,
+  .home-stop {
+    animation: none;
+  }
+}

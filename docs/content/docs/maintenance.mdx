@@ -1,0 +1,64 @@
+---
+title: Maintenance
+description: Prune and check the repositories, clean up after removed containers, and run restic yourself
+---
+
+## Prune and check
+
+Forgetting a snapshot doesn't free its space; **prune** does. Each location is pruned weekly by default.
+
+**Check** verifies that a repository is intact, and is off by default. With `check_read_data_subset`, it also reads a
+part of the data each time, which is the only way to find damaged files.
+
+```yaml
+BACKUP_LOCATIONS: |
+  s3:
+    repository: s3:https://s3.eu-central-1.amazonaws.com/my-bucket/backups
+    password_file: /run/secrets/restic-password
+    prune_schedule: '0 5 * * 0'
+    check_schedule: '0 6 * * 0'
+    check_read_data_subset: 10%
+```
+
+Backups to the location wait while it is pruned or checked. `cli check` runs a check right away.
+
+## Removing jobs that are gone
+
+Old snapshots are only forgotten when a job runs, so the snapshots of a removed container stay forever. Remove them with
+`forget-job`:
+
+```bash
+docker compose exec backup cli forget-job old-app --dry-run      # what would be deleted
+docker compose exec backup cli forget-job old-app                # delete it, in all locations
+docker compose exec backup cli forget-job --unseen-for 90        # every job that's gone and has no snapshot for 90 days
+```
+
+<Callout type="warn">This can't be undone. Look at the `--dry-run` first.</Callout>
+
+The space comes back with the next prune, or right away with `--prune`.
+
+## Running restic yourself
+
+```bash
+docker compose exec backup cli restic s3 snapshots
+docker compose exec backup cli restic s3 -- --json stats
+```
+
+This runs restic with the repository and credentials of a location. Put `--` before arguments that start with `-`.
+
+Every repository is a plain restic repository, so restic itself and tools built on it, like Backrest (see the
+[`manual-backrest` example](https://github.com/MauriceNino/backup/tree/main/examples/manual-backrest)), can read it.
+Snapshots are tagged `job:<name>`.
+
+<Accordions>
+<Accordion title="Details">
+
+- A location no job uses isn't pruned or checked.
+- `forget-job` refuses jobs whose container still exists, since its next backup would start from scratch. `--force`
+  overrides that.
+- With `--unseen-for`, a stopped container counts as gone unless `BACKUP_INCLUDE_STOPPED=true`. Pick more days than you
+  ever leave one stopped.
+- If a location can't be read, `forget-job` deletes nothing.
+
+</Accordion>
+</Accordions>

@@ -3,38 +3,58 @@ title: FAQ
 description: Passwords, moving hosts, design choices and how this compares to other tools
 ---
 
-## What if I lose the restic password?
+## Data and passwords
 
-The backups can't be read, by anyone. restic encrypts everything with it and there is no recovery. Keep a copy outside
-of the host (a password manager, a printed sheet), and test it: `backup restore JOB --dry-run` reads the repository and
-proves that the password works. A location can have its own password, so losing one doesn't lose the others.
+<Accordions type="multiple">
+<Accordion title="What if I lose the restic password?" id="what-if-i-lose-the-restic-password">
 
-## How do I move to a new host?
+The backups can't be read, by anyone. There is no recovery. Keep a copy outside of the host, like in a password manager,
+and test it now and then with `cli restore JOB --dry-run`.
 
-Start the backup container on the new host with the same `BACKUP_LOCATIONS` and `BACKUP_JOBS` (or the same `backup.yml`)
-and the same passwords, and the repositories are picked up where they are: snapshots, retention and deduplication
-continue. To get the data back, see [a new host](restore#a-new-host-disaster-recovery). The state volume isn't needed,
-it only holds the results of the last runs.
+</Accordion>
+<Accordion title="How do I move to a new host?" id="how-do-i-move-to-a-new-host">
 
-## Do I have to mount the data into the backup container?
+Start the backup container on the new host with the same configuration and passwords. It picks up the repositories where
+they are. To get the data back, see [A new host](./restore.mdx#a-new-host).
 
-No. A short-lived helper container with the mounts of the container that is backed up (`--volumes-from`) reads the data
-for each run, see [Reading the data](concepts#reading-the-data). Creating containers needs rights that are root on the
-host. If you don't want to allow that (see [Security](security)), set `BACKUP_MOUNTS=manual` and mount the data into the
-backup container yourself, read-only. That is one line per volume, and the backup container tells you the exact line
-when one is missing.
+</Accordion>
+<Accordion title="Do I have to mount the data into the backup container?" id="do-i-have-to-mount-the-data-into-the-backup-container">
 
-## Can I back up a container's own file system?
+No. A short-lived helper container reads it, see [Reading the data](./how-it-works.mdx#reading-the-data). You can still
+[mount it yourself](./security.mdx#mounting-the-data-yourself) if you prefer.
+
+</Accordion>
+<Accordion title="Can I back up a container's own file system?" id="can-i-back-up-a-containers-own-file-system">
 
 No, only volumes and bind mounts. Put the data you care about on a volume.
 
-## Can one container have a database dump and its files backed up?
+</Accordion>
+<Accordion title="Can one container have a database dump and its files backed up?" id="can-one-container-have-a-database-dump-and-its-files-backed-up">
 
-Not with one job: a dump replaces the file backup of its container. For an app with a database and uploads (Vaultwarden
-attachments, for example), run the database as its own container with `backup.stdin.preset`, or use `backup.stop` and
-back up the files while the app is stopped. See the [`vaultwarden` example](examples).
+No, a dump replaces the file backup. If the database has its own container, dump that one and back up the files of the
+app container, like the [`nextcloud` example](https://github.com/MauriceNino/backup/tree/main/examples/nextcloud). If
+both live in one container, back up its files with [`backup.stop`](./hooks.mdx#stopping-containers) instead.
 
-## How does this compare to other tools?
+</Accordion>
+<Accordion title="Does it work without Docker?" id="does-it-work-without-docker">
+
+Backing up needs Docker. Listing snapshots and restoring into a directory don't, see
+[A new host](./restore.mdx#a-new-host).
+
+</Accordion>
+</Accordions>
+
+## Design
+
+<Accordions type="multiple">
+<Accordion title="Why restic?" id="why-restic">
+
+Incremental, deduplicated and encrypted backups to almost any storage are restic's job, and it is well tested. This tool
+runs it as a program, it doesn't reimplement it, so every repository can also be used with restic itself
+(`backup restic LOCATION ...`), or with tools built on it.
+
+</Accordion>
+<Accordion title="How does this compare to other tools?" id="how-does-this-compare-to-other-tools">
 
 - **[stack-back](https://github.com/lawndoc/stack-back):** also restic and labels on containers. Compared to it, this
   tool has several locations with their own retention and schedule, hooks in the middle of the run, restores with the
@@ -44,12 +64,5 @@ back up the files while the app is stopped. See the [`vaultwarden` example](exam
 - **[resticker](https://github.com/djmaze/resticker):** restic on a cron schedule for the paths you mount into it. No
   discovery, hooks or labels, so every container is configured in the backup container.
 
-## Why restic?
-
-Incremental, deduplicated and encrypted backups to almost any storage are restic's job, and it is well tested. This tool
-runs it as a program, it doesn't reimplement it, so every repository can also be used with restic itself
-(`backup restic LOCATION ...`).
-
-## Does it work without Docker?
-
-Not for backing up. Restoring needs no Docker, see above.
+</Accordion>
+</Accordions>

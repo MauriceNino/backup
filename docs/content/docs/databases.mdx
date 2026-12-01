@@ -1,0 +1,81 @@
+---
+title: Back up databases
+description: Back up a database as a dump, or the output of any command
+---
+
+Copying the files of a running database isn't a safe backup; a dump is. `backup.stdin.preset` backs up a dump instead of
+the container's files:
+
+```yaml title="docker-compose.yml"
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_PASSWORD: change-me
+    labels:
+      backup.enable: 'true'
+      backup.stdin.preset: postgres
+```
+
+The dump runs inside the database container and is streamed straight into restic: no temporary files, no extra volume.
+If the dump fails, no snapshot is made.
+
+## Presets
+
+| Preset          | Dumps with                                     | Credentials from the container's environment              |
+| --------------- | ---------------------------------------------- | --------------------------------------------------------- |
+| `postgres`      | `pg_dumpall`                                   | `POSTGRES_USER` (default `postgres`), `POSTGRES_PASSWORD` |
+| `mariadb`       | `mariadb-dump --all-databases` as `root`       | `MARIADB_ROOT_PASSWORD` or `MYSQL_ROOT_PASSWORD`          |
+| `mysql`         | `mysqldump --all-databases` as `root`          | `MARIADB_ROOT_PASSWORD` or `MYSQL_ROOT_PASSWORD`          |
+| `sqlite:<path>` | SQLite's online backup of the file at `<path>` | -                                                         |
+
+The credentials are read inside the container, so the backup container never sees them.
+
+`sqlite:` takes the absolute path of the database file in the container (`sqlite:/data/app.db`). It's safe while the app
+is writing, also in WAL mode, and needs nothing installed in the container.
+
+## Any other command
+
+Any command that writes the data to its standard output works:
+
+```yaml
+labels:
+  backup.enable: 'true'
+  backup.stdin.command: mongodump --archive --gzip
+  backup.stdin.restore: mongorestore --archive --gzip --drop
+  backup.stdin.file-extension: archive
+```
+
+- `backup.stdin.command` runs in the container with `sh -c`. Its output is the backup.
+- `backup.stdin.restore` reads the backup from standard input. Without it, the backup can only be restored to a
+  directory.
+- `backup.stdin.file-extension` names the file in the snapshot (`/<job>.archive`). Default `bin`.
+
+## Restoring
+
+```bash
+docker compose exec backup cli restore shop-db "yesterday 04:00"
+```
+
+The dump is loaded into the **running** database: what's in the backup replaces what's there, everything else stays.
+`--to /restore` writes the dump to a directory instead. See [Restoring a database](./restore.mdx#a-database).
+
+<Callout>
+  Restoring `postgres` into the server it came from prints errors like `role "shop" already exists`. They are expected,
+  the data is restored.
+</Callout>
+
+<Accordions>
+<Accordion title="Details">
+
+- The container has to be running, except for `sqlite:`.
+- A dump replaces the file backup, so a container can't have both. For an app with a separate database container, dump
+  the database and back up the app's files, like the
+  [`nextcloud` example](https://github.com/MauriceNino/backup/tree/main/examples/nextcloud).
+- `backup.paths`, `backup.exclude` and `backup.stop` don't work with a dump, since there are no files and a stopped
+  container can't run a command. `sqlite:` is the exception for `backup.stop`.
+- The snapshot holds one file: `/<job>.sql` for the SQL presets, the database's own file name for `sqlite:`.
+- `sqlite:` reads the whole database into memory, so the backup needs about as much memory as the database is big.
+
+</Accordion>
+</Accordions>

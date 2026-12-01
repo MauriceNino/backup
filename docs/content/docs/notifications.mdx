@@ -1,16 +1,12 @@
 ---
 title: Notifications and monitoring
-description: Get told when a backup fails, ping a monitoring service, and watch the container's health
+description: Get told when a backup fails, and notice when backups stop happening
 ---
-
-Three things tell you how backups are going, and they work together: notifications when a run ends, pings that a
-monitoring service can watch for silence, and the health of the container itself.
 
 ## Notifications
 
-Notifications are sent with [Apprise](https://github.com/caronc/apprise), which supports over a hundred services
-(Discord, Telegram, Slack, email, ntfy, Gotify, Matrix, Pushover and many more) with URLs of the same style,
-`service://...`. Each service's URL format is described in the Apprise documentation.
+Get a message when a backup fails, on Discord, Telegram, Slack, email, ntfy, Gotify, Matrix and
+[many more](https://github.com/caronc/apprise/wiki):
 
 ```yaml title="docker-compose.yml"
 backup:
@@ -22,14 +18,11 @@ backup:
       on: [failure, warning]
 ```
 
-| Key         | Meaning                                                                                               |
-| ----------- | ----------------------------------------------------------------------------------------------------- |
-| `urls`      | Where to send, a list of URLs.                                                                        |
-| `urls_file` | A file with one URL per line, blank lines and lines that start with `#` are skipped. Added to `urls`. |
-| `on`        | `failure`, `warning` and `success`, in any combination. Default `failure`.                            |
-
-A notification is sent for every run that ends with one of the results in `on`, and for a prune or check of a location
-that fails. It looks like this:
+| Key         | Meaning                                                                            |
+| ----------- | ---------------------------------------------------------------------------------- |
+| `urls`      | Where to send, as [Apprise URLs](https://github.com/caronc/apprise/wiki).          |
+| `urls_file` | A file with one URL per line, added to `urls`.                                     |
+| `on`        | Which results to notify about: `failure`, `warning`, `success`. Default `failure`. |
 
 ```text
 [backup] shop-db: warning
@@ -42,30 +35,16 @@ Snapshot: abcdef12
 Error: s3: no route
 ```
 
-A run is a `warning` when a snapshot is missing files that couldn't be read, when a location with `on_error: warn`
-failed, when a stopped container didn't become healthy, or when a `final` hook failed. Runs that you start with
-`backup run` send notifications too, `backup check` doesn't.
-
-<Callout type="warn">
-  The URLs contain tokens. Don't put them in a Compose file that you share: use `urls_file` with a Docker secret
-  (`urls_file: /run/secrets/notification-urls`). `backup config` and the log never show them, not even when Apprise
-  can't make sense of one. The log says which one (by its position) isn't valid, and a service that can't be reached is
-  a warning in the log. A notification that fails never fails the backup.
+<Callout type="warn" title="The URLs are secrets">
+  Notification URLs contain tokens. Keep them out of a Compose file you share: put them in a file and use `urls_file:
+  /run/secrets/notification-urls` with a Docker secret.
 </Callout>
-
-Notifications about failures can also be sent from a [`final` hook](hooks), for example a `curl` of your own, for
-anything that Apprise doesn't cover.
 
 ## Pings
 
-`backup.ping` is the base URL of a [healthchecks.io](https://healthchecks.io)-style check. The job pings it at the start
-of every run and when the run is over:
-
-| When                               | Request            | Body                         |
-| ---------------------------------- | ------------------ | ---------------------------- |
-| A run starts                       | `POST <url>/start` | -                            |
-| The run was a success or a warning | `POST <url>`       | The summary shown above.     |
-| The run failed                     | `POST <url>/fail`  | The summary, with the error. |
+A notification can't tell you that backups stopped happening altogether, because the host is down or the container was
+removed. A monitoring service like [healthchecks.io](https://healthchecks.io) can: the job pings it on every run, and it
+alerts you when the pings stop coming.
 
 ```yaml
 labels:
@@ -73,23 +52,24 @@ labels:
   backup.ping: https://hc-ping.com/your-uuid
 ```
 
-Like the other settings it can be set for all containers with `ping` in the [job defaults](configuration#job-defaults),
-but then every job pings the same check, so a check per job is usually what you want. The monitoring service tells you
-when a ping **doesn't come**, which notifications can't: a host that is down, a container that was removed, or a
-scheduler that stopped.
+The job pings `<url>/start` when a run starts, `<url>` when it succeeds and `<url>/fail` when it fails.
 
-A run of only one location of a job (a [location's own schedule](schedules#per-location-schedules), or
-`backup run --location`) doesn't ping.
+Uptime Kuma push URLs work too: use the URL Kuma shows, with its `?status=up&msg=OK&ping=` query.
 
-**Uptime Kuma** push URLs work too. Use the URL that Kuma shows, with its query
-(`.../api/push/TOKEN?status=up&msg=OK&ping=`). A successful run requests it as it is, a failed one with `status=down`,
-and nothing is sent at the start, since Kuma has no such thing.
+## Health check
 
-The URL is a secret as well (its path is the token), and is hidden in `backup config` and in the log.
+The backup container's Docker health check turns **unhealthy** when the last run of a job, or the last scheduled prune
+or check of a location, failed, or when one of them is overdue: no successful run for twice its interval.
+`docker compose ps` shows it, and tools like autoheal or Uptime Kuma's Docker monitor can act on it.
 
-## The health of the container
+<Accordions>
+<Accordion title="Details">
 
-The `HEALTHCHECK` of the image runs [`backup healthcheck`](cli#backup-healthcheck), which needs no Docker access. The
-container is unhealthy when the last run of a job, to one of its locations, or a prune or check failed, or when
-something is overdue. `docker compose ps` shows it, and tools that watch container health (Docker's own restart policies
-with autoheal, Uptime Kuma's Docker monitor and so on) can act on it.
+- Scheduled prune and check of a location also notify when their result is in `on`.
+- A notification or ping that fails never fails the backup.
+- `backup config` and the log never show notification or ping URLs.
+- Runs of a single location (a location's own schedule) don't ping.
+- `BACKUP_OVERDUE_FACTOR` changes how many intervals a job may be late (default `2`).
+
+</Accordion>
+</Accordions>

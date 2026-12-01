@@ -1,19 +1,14 @@
 ---
-title: Start a backup from a container
-description: Let an app ask for a backup over HTTP and wait for it, for example before it migrates its database
+title: HTTP API
+description: Let another container start a backup and wait for it, for example before a database migration
 ---
 
-Jobs run on their schedules, but some apps know better when a backup is needed. A bot that was just redeployed might
-have migrations pending: it wants a fresh backup first, and it has to wait for the backup before it touches the data.
-
-The backup container can listen for such requests. It is **off by default**, every request needs a **token**, and only
-the jobs that opt in with `backup.allow-api` can be started.
+An app can ask for a backup over HTTP, for example right before it migrates its database. The API is off by default,
+needs a token, and only starts jobs that allow it.
 
 ## Turn it on
 
-Set the address to listen on and a token on the backup container, and opt the job in with a label:
-
-```yaml
+```yaml title="docker-compose.yml"
 services:
   bot:
     image: my-discord-bot:latest
@@ -26,9 +21,7 @@ services:
     labels:
       backup.enable: 'true'
       backup.stdin.preset: sqlite:/data/bot.db
-      backup.schedule: '@daily'
-      # This job can be started over the API
-      backup.allow-api: 'true'
+      backup.allow-api: 'true' # this job can be started over the API
 
   backup:
     image: ghcr.io/mauricenino/backup:latest
@@ -47,17 +40,10 @@ volumes:
   bot-data:
 ```
 
-| Variable            | Meaning                                                                                                      |
-| ------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `BACKUP_API_LISTEN` | `:8080` (all interfaces), `127.0.0.1:8080` or `[::1]:8080`. Without it there is no API.                      |
-| `BACKUP_API_TOKEN`  | The token, also as `BACKUP_API_TOKEN_FILE` to read it from a file (use a secret). Required with the address. |
-
-Both are plain variables and have no YAML key. `backup config` shows the address, and the token masked.
-
-The backup container refuses to start with an address and no token, even on `127.0.0.1`.
-
-`backup.allow-api` is a label like the others, so `BACKUP_JOBS` accepts `allow-api` for a job of a container that can't
-carry labels. It can't be a job default: every job that can be started this way says so itself.
+<Callout type="warn">
+  Anyone with the token can start backups. Keep the port on a private network, don't publish it with `ports`, and keep
+  the token in a secret. The API speaks plain HTTP.
+</Callout>
 
 ## Start a backup
 
@@ -66,26 +52,24 @@ curl -fsS -X POST -H "Authorization: Bearer $(cat /run/secrets/backup-api-token)
   "http://backup:8080/jobs/bot/run?wait=true"
 ```
 
-`POST /jobs/<job>/run` takes the name of the job (see `backup jobs`) and these query parameters:
+| Parameter | Meaning                                                                        |
+| --------- | ------------------------------------------------------------------------------ |
+| `wait`    | `true` answers when the run is done. Otherwise the answer comes right away.    |
+| `timeout` | With `wait=true`: seconds to wait at most.                                     |
+| `force`   | `true` doesn't join a run that's already going, but starts a new one after it. |
 
-| Parameter | Meaning                                                                                                    |
-| --------- | ---------------------------------------------------------------------------------------------------------- |
-| `wait`    | `true`: answer when the run is done. Default `false`: answer `202` right away and leave the run to itself. |
-| `timeout` | Seconds to wait at most, only with `wait=true`. When the run isn't done by then the answer is `202`.       |
-| `force`   | `true`: don't join a run that is going, start a new one when it is done and wait for that one instead.     |
+The run is a normal run of the job, with hooks, notifications and pings, but only to the primary location so the caller
+doesn't wait for uploads. If the job is already running, the request joins that run instead of starting another.
 
-Every answer is JSON, and the status code says how the run is going, so `curl -f` is all a script needs:
-
-| Status | Meaning                                                                                                                   |
-| ------ | ------------------------------------------------------------------------------------------------------------------------- |
-| `200`  | The run is done and the data is saved (the result is `success` or `warning`).                                             |
-| `202`  | The run isn't done: without `wait` right away, with `wait` when `timeout` ran out. It goes on in both cases.              |
-| `400`  | A query parameter is wrong: `wait` and `force` are `true` or `false`, `timeout` a number of seconds above 0.              |
-| `401`  | The token is missing or wrong.                                                                                            |
-| `404`  | There is no such path or job, or the job doesn't have `backup.allow-api`. Jobs with problems are also `404`, see the log. |
-| `405`  | The wrong method for the path.                                                                                            |
-| `500`  | The run failed (or crashed).                                                                                              |
-| `503`  | The backup container is shutting down.                                                                                    |
+| Status | Meaning                                                   |
+| ------ | --------------------------------------------------------- |
+| `200`  | The run is done and the data is saved.                    |
+| `202`  | The run isn't done yet (no `wait`, or `timeout` ran out). |
+| `400`  | A parameter is wrong.                                     |
+| `401`  | The token is missing or wrong.                            |
+| `404`  | No such job, or it doesn't have `backup.allow-api`.       |
+| `500`  | The run failed.                                           |
+| `503`  | The backup container is shutting down.                    |
 
 ```json
 {
@@ -100,21 +84,24 @@ Every answer is JSON, and the status code says how the run is going, so `curl -f
 }
 ```
 
-`status` is how the request got its run: `started` (this request started it), `joined` (it was already running) or
-`queued` (it starts after the one that is running, because of `force`, or because only the upload to a secondary
-location is running). `state` is `queued`, `running`, `done` or `cancelled` (the backup container shut down). `result`,
-`snapshot_id`, `error` and the times are there once the state is `done`.
+## Back up before a migration
+
+```bash
+#!/bin/sh
+set -eu
+if ./bot migrate --pending; then
+  curl -fsS -X POST -H "Authorization: Bearer $(cat /run/secrets/backup-api-token)" \
+    "$BACKUP_URL/jobs/bot/run?wait=true&force=true"
+  ./bot migrate
+fi
+exec ./bot start
+```
+
+If the backup fails, `curl -f` fails and the bot doesn't migrate.
 
 ## Long backups
 
-A backup can take hours, and a request that waits that long may not survive a proxy, or the patience of a script. There
-are two ways around it.
-
-**Wait for a while.** `wait=true&timeout=60` waits up to a minute and answers `202` if the run isn't done. The run goes
-on, and the script can ask `GET /jobs/<job>` about it.
-
-**Don't wait.** Without `wait` the answer is `202` right away, and the script asks `GET /jobs/<job>` itself. It says
-whether the job is running, and how the last run went:
+A request that waits for hours may not survive a proxy. Start the run without `wait`, then poll `GET /jobs/<job>`:
 
 ```json
 {
@@ -132,9 +119,8 @@ whether the job is running, and how the last run went:
 }
 ```
 
-A run has no ID to ask about: the job is the handle, and the snapshot only exists at the end, in `last_run`. Remember
-when the last run finished before you start, and a run is yours when it is done (`running` is `false`) and `finished` is
-a different time:
+Runs have no id: note `last_run.finished` before you start, and your run is done when `running` is `false` and
+`finished` changed.
 
 ```bash
 api="http://backup:8080/jobs/bot"
@@ -144,46 +130,16 @@ status() { curl -fsS -H "$auth" "$api"; }
 before=$(status | jq -r .last_run.finished)
 curl -fsS -X POST -H "$auth" "$api/run" > /dev/null
 while [ "$(status | jq .running)" = true ]; do sleep 10; done
-# fails when the run failed
 status | jq -e --arg before "$before" '.last_run.finished != $before and .last_run.result != "failure"'
 ```
 
-`GET /jobs/<job>` needs the token and `backup.allow-api` too, and doesn't start anything. It also shows the scheduled
-runs, and it comes from the state volume, so it survives a restart of the backup container.
+<Accordions>
+<Accordion title="Details">
 
-## What the run does
+- `BACKUP_API_LISTEN` takes `:8080`, `127.0.0.1:8080` or `[::1]:8080`. The container refuses to start without a token.
+- `status` in the answer is `started`, `joined` (the job was already running) or `queued` (it starts after the running
+  one). `state` is `queued`, `running`, `done` or `cancelled`.
+- `allow-api` can't be a job default: every job that can be started this way says so itself.
 
-It is a normal run of the job, with two differences:
-
-- It only backs up to the **primary location**, the first of the job's `locations`, so the caller doesn't wait for
-  uploads. Secondary locations get the data with the job's next scheduled run.
-- It is not started when the same job is running. A request then **joins** that run and gets its result, so a redeploy
-  loop can't pile up backups. Use `force=true` when the data has to be saved _after_ the request, not just recently.
-
-Apart from that, the hooks run, containers are stopped when `backup.stop` says so, the ping and the notifications are
-sent, and the run is the last run of the job for `backup jobs` and the health check. The schedule of the job doesn't
-change.
-
-## Back up before a migration
-
-The bot starts, checks whether it has migrations pending, and only then asks for a backup:
-
-```bash
-#!/bin/sh
-set -eu
-if ./bot migrate --pending; then
-  curl -fsS -X POST -H "Authorization: Bearer $(cat /run/secrets/backup-api-token)" \
-    "$BACKUP_URL/jobs/bot/run?wait=true&force=true"
-  ./bot migrate
-fi
-exec ./bot start
-```
-
-If the backup fails, `curl -f` fails, `set -e` stops the script, and the bot doesn't migrate.
-
-<Callout type="warn">
-  The API starts backups and nothing else, but anyone who has the token can start a backup of every job that allows it.
-  Keep the port on a private Docker network that only the containers which need it share, don't publish it with `ports`,
-  and don't put the token in a label or in `environment` where `docker inspect` shows it. Use `BACKUP_API_TOKEN_FILE`.
-  The API speaks plain HTTP: put it behind a TLS proxy if it has to cross a network you don't trust.
-</Callout>
+</Accordion>
+</Accordions>

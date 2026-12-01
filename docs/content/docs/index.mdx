@@ -3,32 +3,68 @@ title: Introduction
 description: A label-driven backup container for Docker hosts, built on restic
 ---
 
-Welcome to **MauriceNino/backup**.
+**MauriceNino/backup** backs up the containers on a Docker host. You add one backup container to the host, and every
+container that should be backed up says so with a few labels, right next to its own configuration. The backups are made
+with [restic](https://restic.net), so they are incremental, deduplicated and encrypted, and can go to a local disk, S3,
+B2, SFTP and many other places.
 
-One backup container per host backs up any number of other containers. Each container describes its own backup with
-labels: what to back up, when, where to, and what to run before and after. Backups are made with
-[restic](https://restic.net), so they are incremental, deduplicated and encrypted.
+```yaml title="docker-compose.yml"
+services:
+  db:
+    image: postgres:17
+    labels:
+      backup.enable: 'true' # back this container up
+      backup.stdin.preset: postgres # as a dump, not as files
+      backup.schedule: '@hourly' # more often than the default
+```
 
-## Why MauriceNino/backup?
+## How it works
 
-- **No 1:1 coupling.** One backup container serves the whole host. A container opts in with `backup.enable`, and nothing
-  is backed up unless it asks for it.
-- **Several [locations](./locations.mdx).** A local directory, S3, B2, SFTP, a REST server or anything rclone supports,
-  each with its own retention and schedule.
-- **Settings merge key by key.** A container only sets what differs from the
-  [job defaults](./configuration.mdx#job-defaults): the database hourly, a file share nightly.
-- **Any Docker Compose setup.** Web apps, databases, home lab services or game servers. Everything a container needs is
-  spelled out in its [labels](./labels.mdx), nothing depends on a particular image.
-- **[Security](./security.mdx) you can choose.** Helper containers read the data, or you mount it yourself and lock the
-  backup container down.
+The backup container watches Docker for containers with `backup.enable`. Each of them becomes a **job**. When a job is
+due, the backup container reads the container's volumes, or runs a database dump inside it, and saves a snapshot to the
+repositories you configured, the **locations**. Afterwards it forgets snapshots that are older than the retention
+allows.
 
-<Callout type="warn">
-  This project is under development and nothing is released yet. These docs only describe what already exists.
-</Callout>
+What all jobs share, like where backups go, the default schedule and how long snapshots are kept, is set once on the
+backup container. A container only sets what's different about it. [How it works](./how-it-works.mdx) explains this in
+detail.
+
+## What it does
+
+- **Files and volumes.** Backs up every volume of a container, or only some folders, without mounting anything into the
+  backup container. See [Back up files](./files.mdx).
+- **Databases.** Dumps PostgreSQL, MariaDB, MySQL and SQLite, or the output of any command, instead of copying files
+  that are being written. See [Back up databases](./databases.mdx).
+- **Several locations.** A local disk for fast restores and a remote copy for the day the host is gone, each with its
+  own schedule and retention. See [Locations](./locations.mdx).
+- **Consistent backups.** Pauses apps with commands before and after the backup, or stops their containers for a moment.
+  See [Hooks and stopping](./hooks.mdx).
+- **Monitoring.** Notifies you on Discord, Telegram, email and more when a backup fails, pings services like
+  healthchecks.io, and marks the container unhealthy. See [Notifications](./notifications.mdx).
+- **Restoring.** Lists snapshots, browses their files, and restores them into a directory or straight back into the
+  container, by time like `"yesterday 04:00"`. See [Restoring](./restore.mdx).
+
+Every repository is a plain restic repository, so restic itself and other tools built on it can read it too.
+
+## What you need
+
+- A Docker host. The docs use Docker Compose, but any way of running containers works.
+- Somewhere to keep the backups, ideally another disk and a remote location.
+- A password for the repository, kept somewhere other than the host.
 
 ## Where to go next
 
-- [Getting started](./getting-started.mdx): a web app and its database backed up in a few minutes.
-- [Concepts](./concepts.mdx): how jobs, locations and mounts fit together.
-- [Examples](./examples.mdx): complete setups for common stacks.
-- [Listing and restoring](./restore.mdx): getting your data back, which is the point of it all.
+<Cards>
+  <Card title="Quickstart" href="/docs/getting-started">
+    Your first backup in five minutes.
+  </Card>
+  <Card title="Examples" href="/docs/examples">
+    Complete setups for common stacks.
+  </Card>
+  <Card title="How it works" href="/docs/how-it-works">
+    Jobs, locations, runs, and how settings come together.
+  </Card>
+  <Card title="Security" href="/docs/security">
+    What the backup container can do on your host, and how to lock it down.
+  </Card>
+</Cards>

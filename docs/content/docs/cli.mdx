@@ -1,101 +1,65 @@
 ---
-title: CLI reference
-description: The backup command
+title: CLI
+description: Every command of the backup program
 ---
 
-The image has one program with two names: `backup` is the entrypoint of the image, and `cli` is the same program under a
-short name for typing commands. Use `cli` in the running container:
+Run commands in the backup container with `cli`:
 
 ```bash
 docker compose exec backup cli <command>
 ```
 
-The first `backup` is the name of your Compose service, so use yours if it is called something else. The headings on
-this page name the commands: `backup jobs` is `cli jobs`.
+Every command exits with `0` when it worked, `1` when something failed, and `2` when it was used wrongly. `--version`
+prints the version.
 
-## backup jobs
+## jobs
 
-Lists the jobs that were found: the containers with `backup.enable` and the entries of `BACKUP_JOBS`, with their
-schedule, next run and locations. A location with its own schedule shows it in parentheses.
+```bash
+cli jobs
+```
+
+Lists every job with its schedule, next and last run and locations, and checks it. Jobs with a problem are listed with
+the problem below the table, and don't run until it is fixed.
 
 ```text
-JOB            CONTAINER        WHAT     SCHEDULE   NEXT RUN          LOCATIONS
-bkm1-broken    bkm1-broken-1    -        -          -                 PROBLEM, see below
-bkm1-db        bkm1-db-1        mariadb  @hourly    2026-11-30 13:00  local, s3 (0 3 * * *)
-bkm1-web       bkm1-web-1       files    0 4 * * *  2026-12-01 04:00  local
+JOB          CONTAINER      WHAT      SCHEDULE   NEXT RUN          LAST RUN                 LOCATIONS
+shop-app     shop-app-1     files     0 4 * * *  2026-12-01 04:00  FAILED 2026-11-30 04:00  local
+shop-broken  shop-broken-1  -         -          -                 -                        PROBLEM, see below
+shop-db      shop-db-1      postgres  @hourly    2026-11-30 13:00  ok 2026-11-30 12:00      local, s3 (0 3 * * *)
 
-bkm1-broken:
+shop-broken:
   label backup.schedul: unknown key 'schedul'
 ```
 
-Every job is checked: its labels, the locations it names, and that the data it would back up can be read (with
-`BACKUP_MOUNTS=manual`, that the backup container mounts it). Jobs with a problem are listed but never run. The exit
-code is `1` if there is any problem and `0` otherwise.
+## config
 
-## backup config
+```bash
+cli config
+```
 
-Shows the effective configuration: the settings of the backup container, the locations, and every job with the value of
-every key and where it came from (`label backup.retention.s3`, `yaml jobs.defaults.schedule`,
-`env BACKUP_JOBS defaults.schedule`, `built-in default`). For file jobs it also shows how each mounted path of the
-container is read: in the backup container (a path of its own mounts), or in a helper container.
+Shows the effective configuration: every setting of every job, and where it came from. Secrets are masked.
 
 ```text
-  bkm1-web  [labels, container bkm1-web-1]
-    name              bkm1-web                    (compose project and service)
+  shop-app  [labels, container shop-app-1]
+    name              shop-app                    (compose project and service)
     schedule          0 4 * * *                   (env BACKUP_JOBS defaults.schedule)
     locations         local                       (label backup.locations)
     retention[local]  daily=3,weekly=2,monthly=2  (env BACKUP_JOBS defaults.retention)
     data
-      /etc/app          -> in a helper container  (read-only)
       /var/www/uploads  -> in a helper container  (read-only)
 ```
 
-With `BACKUP_MOUNTS=manual`, or when you mounted the data into the backup container yourself, the paths are the ones of
-the backup container instead, like `-> /sources/uploads`.
-
-Secrets are masked. The exit code is `1` if the configuration is invalid, Docker can't be reached or a job has a
-problem.
-
-## Environment
-
-The CLI reads the same configuration as the container, so it needs the same environment. `docker compose exec` provides
-it. The Docker API is reached through the socket, or with `DOCKER_HOST`, like the Docker CLI does.
-
-## backup serve
-
-Runs the jobs on their schedules until it is stopped. This is the default command of the image, so the container does it
-without any arguments.
-
-- A job doesn't run when the container starts, only when it is due. A job whose previous run is still going when it
-  comes due again is skipped, with a warning in the log.
-- New, removed and restarted containers are noticed through the Docker event stream, and the full list is read again
-  every five minutes. Changes to labels need a restart of the container that has them (Docker doesn't change labels on a
-  running container). Changes to the environment (or the configuration file) of the backup container need a restart of
-  the backup container.
-- `BACKUP_CONCURRENCY` limits how many jobs run at once. Default `1`.
-- On `SIGTERM` (`docker stop`) running jobs are interrupted and their `post` and `final` hooks run before the container
-  exits, see [Hooks](hooks#the-run-lifecycle).
-
-## backup run
+## run
 
 ```bash
 cli run JOB [JOB...] [--location NAME]
 cli run --all [--location NAME]
 ```
 
-Runs jobs now, one after the other, and prints the result of each: `shop-db: success, snapshot 0a9c9aa0, 0.2 MiB added`.
-The log of the run goes to stderr. The exit code is `1` if any run failed.
+Runs jobs now and prints the result of each. With `--location`, only that location is served, as its own
+[schedule](./schedules.mdx#per-location-schedules) would.
 
-With `--location`, only that location of the jobs is served, the same as its own
-[schedule](schedules#per-location-schedules) does: a copy-only run for a `copy` location, a full run to that location
-for a `direct` one. With `--all`, jobs that don't use the location are left out, and naming one is an error.
-
-A manual run doesn't know about a scheduled run of the same job that is going on at the same time. restic copes with
-that, but the hooks of the two runs overlap, so wait for the scheduled one to finish.
-
-## backup snapshots, files, diff, restore
-
-Listing and restoring has its own page: [Listing and restoring](restore).
+## snapshots, files, diff, restore
 
 ```bash
 cli snapshots [JOB] [--location NAME]
@@ -104,59 +68,46 @@ cli diff JOB SNAPSHOT1 SNAPSHOT2 [--location NAME]
 cli restore JOB [SNAPSHOT] [--location NAME] [--path PATH...] [--to DIR | --in-place] [--yes] [--dry-run] [--no-keep]
 ```
 
-They read the primary location of the job, or the one named by `--location`. They work without Docker access, if the
-location is named or the job defaults say which one it is.
+See [Restoring](./restore.mdx).
 
-## backup forget-job
+## forget-job
 
 ```bash
-cli forget-job JOB [JOB...] [--location NAME] [--prune] [--dry-run] [--yes]
+cli forget-job JOB [JOB...] [--location NAME] [--force] [--prune] [--dry-run] [--yes]
 cli forget-job --unseen-for DAYS [--location NAME] [--prune] [--dry-run] [--yes]
 ```
 
-Removes every snapshot of a job from the repositories. Retention only ever looks at jobs that still run, so the
-snapshots of a container that you removed stay forever until you do this. See
-[Removing jobs that are gone](restore#removing-jobs-that-are-gone).
+Deletes every snapshot of jobs whose containers are gone. See
+[Removing jobs that are gone](./maintenance.mdx#removing-jobs-that-are-gone).
 
-With job names it removes those jobs, in all locations or in the one named by `--location`. A job that still exists on
-this host is refused (`--force` overrides that). With `--unseen-for DAYS` it removes every job that is not on this host
-and whose newest snapshot, in all the locations it is looked for in, is older than that many days. That needs Docker, to
-know what is gone.
-
-It prints what it would remove and asks first (`--yes` skips that, `--dry-run` only prints). The data of the forgotten
-snapshots leaves the repository with the next [prune](schedules#prune-and-check), or right away with `--prune`.
-
-## backup restic
+## restic
 
 ```bash
-cli restic LOCATION -- ARGS...
+cli restic LOCATION [--] ARGS...
 ```
 
-Runs restic with the repository and credentials of a location, for anything the other commands don't do. The exit code
-is restic's.
+Runs restic on a location. See [Running restic yourself](./maintenance.mdx#running-restic-yourself).
 
-## backup check
+## check
 
 ```bash
 cli check [--location NAME]
 ```
 
-Checks the repositories of all locations, or of one, with the `check_read_data_subset` of each. It waits for jobs that
-are running on the location. Prints `ok` or the problem for each location, and exits `1` if any check failed. This is
-the same as the `check_schedule` of a location does.
+Checks the repositories now. See [Prune and check](./maintenance.mdx#prune-and-check).
 
-## backup healthcheck
+## healthcheck
 
-Prints `healthy` and exits `0`, or says what is wrong and exits `1`. It is the `HEALTHCHECK` of the image, so
-`docker compose ps` shows the container as unhealthy when:
+```bash
+cli healthcheck
+```
 
-- the last run of any job **failed**, or its last run to one of its locations did, or the last prune or check of a
-  location did. A `warning` (including a location with `on_error: warn`) is still healthy, and the next successful run
-  makes it healthy again.
-- a job, or a location of it that has a schedule of its own, is **overdue**: it has no successful run within
-  `overdue_factor` (default `2`) times its interval, counted from its last success, or from when it was first seen. For
-  a cron schedule the interval is the gap between two runs.
+The health check of the image. Prints `healthy`, or what's wrong. See [Health check](./notifications.mdx#health-check).
 
-It reads the results of the runs from the state directory and needs no Docker access, so it also works when the socket
-proxy is down. A job that no longer exists is forgotten and can't be overdue. Use it with monitoring that watches the
-container's health, or call it yourself.
+## serve
+
+```bash
+cli serve
+```
+
+Runs the jobs on their schedules. This is what the container runs by default.

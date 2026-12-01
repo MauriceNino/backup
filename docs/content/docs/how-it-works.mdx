@@ -1,0 +1,75 @@
+---
+title: How it works
+description: Jobs, locations, runs, and how the settings of a job come together
+---
+
+One backup container runs on the host. It finds the containers that ask to be backed up, runs their backups on a
+schedule with restic, and saves the snapshots to one or more repositories.
+
+## Jobs
+
+A **job** is one container that is backed up: its files, or the output of a command in it, like a database dump.
+
+Containers opt in with `backup.enable: 'true'`; nothing else is ever touched. A job is named after its Compose project
+and service (`shop-db`), or after the container outside of Compose. `backup.name` picks another name. Containers that
+can't carry labels get an entry in [`BACKUP_JOBS`](./configuration.mdx#jobs-for-containers-without-labels) instead.
+
+Stopped containers are skipped unless `BACKUP_INCLUDE_STOPPED=true`. New and removed containers are picked up
+automatically. A changed label takes effect when its container is recreated, since Docker doesn't change the labels of a
+running container.
+
+## Locations
+
+A **location** is a restic repository with its credentials, defined on the backup container. A job backs up to one or
+more of them. The first is its **primary**; the others get copies. See [Locations](./locations.mdx).
+
+All jobs share the repository of a location, so identical data is stored once. Each snapshot is tagged with its job, and
+a job only ever forgets its own snapshots.
+
+## Runs
+
+A **run** is one backup of a job. In order, it:
+
+1. runs the `pre` [hooks](./hooks.mdx),
+2. [stops](./hooks.mdx#stopping-containers) the container, if `backup.stop` is set,
+3. saves the snapshot to the primary location (and to locations in `direct` mode),
+4. starts the container again,
+5. runs the `post` hooks,
+6. copies the snapshot to the other locations,
+7. forgets old snapshots according to the [retention](./schedules.mdx#retention),
+8. runs the `final` hooks.
+
+A run ends as one of:
+
+- **`success`**.
+- **`warning`**: the data is saved, but something is off. Some files couldn't be read, a location with `on_error: warn`
+  failed, a stopped container didn't become healthy again, or a `final` hook failed.
+- **`failure`**: anything else that goes wrong.
+
+`backup jobs` shows the result, [notifications](./notifications.mdx) report it, and a failure makes the backup container
+unhealthy.
+
+## Reading the data
+
+You don't mount the data you back up into the backup container. For each run, it starts a short-lived **helper
+container** with the volumes of the container being backed up, mounted read-only. restic runs in there, so snapshots
+hold the same paths the app sees (`/var/www/uploads/...`). The helper is removed when the run ends.
+
+Creating containers takes more Docker rights than anything else the tool does. If you'd rather not allow it, you can
+[mount the data yourself](./security.mdx#mounting-the-data-yourself).
+
+## Settings
+
+A job's settings can come from several places, and each key is merged on its own: a container that only sets
+`backup.schedule` keeps the default locations and retention. From lowest to highest priority:
+
+1. The built-in default.
+2. The [job defaults](./configuration.mdx#job-defaults) in `BACKUP_JOBS`.
+3. The container's labels, or its entry in `BACKUP_JOBS`.
+4. The [location's own settings](./configuration.mdx#locations) (`retention`, `schedule`, `mode`, `on_error`), for that
+   location.
+5. The container's per-location labels (`backup.retention.s3`), for that location.
+
+Hooks are the exception: setting `backup.pre` replaces the default `pre` hooks completely, the lines aren't merged.
+
+`backup config` shows the effective value of every key and where it came from.

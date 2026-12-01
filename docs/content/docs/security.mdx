@@ -1,58 +1,66 @@
 ---
 title: Security
-description: What the backup container can do to your host, and how to lock it down
+description: What the backup container can do on your host, and how to lock it down
 ---
 
-The backup container has to find containers, run commands in them, stop and start them, and read their data. That takes
-the Docker API, and the Docker API is root on the host: whoever controls it can start a container that mounts `/` and
-read or change anything. There is no setup in which the backup container can do its job without that power, so the
-question is how hard it is for anything to get into it, and how much it can do from there.
+The backup container needs the Docker socket to find containers, run dumps and hooks in them, and stop and start them.
+Access to the Docker socket is root on the host, in every setup. So the question is how hard it is to get into the
+backup container, and how much it can do from there.
 
-The container opens no port to the internet, it only runs this tool, and the optional [API](api) is off unless you set
-`BACKUP_API_LISTEN`. Compared to the apps it backs up, its attack surface is small. These are the choices you have.
+It opens no port to the internet (the optional [HTTP API](./api.mdx) is off by default), and only runs this tool. Only
+containers with `backup.enable` are ever read.
 
-## Two ways to read the data
+## Helper containers
 
-|                         | `BACKUP_MOUNTS=auto` (default)                               | `BACKUP_MOUNTS=manual`                                   |
-| ----------------------- | ------------------------------------------------------------ | -------------------------------------------------------- |
-| How the data is read    | A helper container with the mounts of the container, per run | Mounts you add to the backup container, read-only        |
-| Setup per container     | None                                                         | One `volumes:` line per volume or directory              |
-| Docker API needed       | Everything above, plus creating and removing containers      | Listing, inspecting, exec, stop and start                |
-| New volume or container | Backed up without touching the backup container              | Not backed up until you mount it (`backup jobs` says so) |
-| What the data can see   | A helper with the mounts of the backup container, read-write | Only the mounts you listed, read-only                    |
-| Paths in snapshots      | The paths of the container (`/var/www/uploads`)              | The mount you chose (`/sources/uploads`)                 |
+By default, the data of each container is read in a short-lived helper container with that container's volumes mounted
+read-only (see [Reading the data](./how-it-works.mdx#reading-the-data)). It runs from the backup container's image, as
+its user, on its network, and is removed after the run. Repository credentials reach it over standard input, so
+`docker inspect` doesn't show them.
 
-Neither changes who is root on the host: both need the socket. `auto` trades convenience for a larger set of Docker
-calls and for an automatic read of everything a labelled container mounts. `manual` makes you decide, one line at a
-time, what the backup container can see, and a backup container that mounts the data read-only can't damage it, whatever
-goes wrong. It also keeps working when you restrict the Docker API in front of it (see below).
+The downside: creating containers needs the most powerful Docker API call there is.
 
-<Callout>
-  A container only gets backed up when it has `backup.enable` (or an entry in `BACKUP_JOBS`), in both modes. A helper
-  container never reads a container that isn't a job.
-</Callout>
+## Mounting the data yourself
 
-## What a helper container is allowed
+With `BACKUP_MOUNTS=manual`, the backup container never creates containers. Instead, you mount the data of every
+container you back up into it, read-only, anywhere you like:
 
-In `auto` mode the backup container creates a container from its own image. It has:
+```yaml title="docker-compose.yml"
+backup:
+  environment:
+    BACKUP_MOUNTS: manual
+  volumes:
+    - uploads:/sources/uploads:ro
+    - ./data/files:/sources/files:ro
+```
 
-- the mounts of the container that is backed up, read-only (writable only for `backup restore --in-place`),
-- the mounts of the backup container itself (the state, the cache and local repositories), and its network, so a
-  repository on another container is found,
-- the user of the backup container, and no health check.
+The backup container matches the mounts to the containers by volume name or host path. When one is missing,
+`backup jobs` prints the exact line to add.
 
-It runs this tool's `_entry` command and nothing else, and is removed when the run ends. One that a crash left behind is
-removed the next time the backup container starts. The command and the repository credentials reach it over its standard
-input, not as environment variables of the container, so `docker inspect` doesn't show them.
+|                        | `auto` (default)                     | `manual`                                      |
+| ---------------------- | ------------------------------------ | --------------------------------------------- |
+| Setup per container    | None                                 | One `volumes:` line per volume                |
+| Docker API             | Also creates and removes containers  | Only list, inspect, exec, stop and start      |
+| A new volume           | Backed up automatically              | Not backed up until you mount it              |
+| Can a run change data? | No                                   | No, and the mount is read-only on top of that |
+| Paths in snapshots     | The container's (`/var/www/uploads`) | Yours (`/sources/uploads`)                    |
 
-The mounts of the container and of the backup container end up in one container, so they must not use the same path for
-different data. A job where they do has a problem that says so.
+With `auto`, mounts you add yourself are used too, so you can mix both.
+
+### Restoring in place with read-only mounts
+
+A backup container that mounts the data read-only can't restore into it. `restore --in-place` then prints a one-off
+command that does the restore in a container with the same data mounted writable:
+
+```text
+docker compose run --rm --use-aliases -v shop_uploads:/writable/uploads:rw backup restore shop-app e286b073 --in-place
+```
+
+Run it as printed, from the folder of your Compose file. `--dry-run` shows the same, so you can check this before you
+need it.
 
 ## Locking the backup container down
 
-Whatever the mode, these limit what the backup container can do. The
-[`hardened` example](https://github.com/MauriceNino/backup/tree/main/examples/hardened) has all of them in one Compose
-file.
+The [`hardened` example](https://github.com/MauriceNino/backup/tree/main/examples/hardened) combines all of this:
 
 ```yaml
 backup:
@@ -60,7 +68,7 @@ backup:
     BACKUP_MOUNTS: manual
     DOCKER_HOST: tcp://socket-proxy:2375
   volumes:
-    - uploads:/sources/uploads:ro # the data, read-only
+    - uploads:/sources/uploads:ro
     - backup-local:/repos/local
     - backup-state:/state
     - backup-cache:/cache
@@ -72,78 +80,54 @@ backup:
   cap_drop:
     - ALL
   cap_add:
-    - DAC_READ_SEARCH # reading files of other users
+    - DAC_READ_SEARCH # read files of other users
   security_opt:
     - no-new-privileges:true
-  pids_limit: 256
 ```
 
-| Setting                       | What it does                                                              | What it costs                                                          |
-| ----------------------------- | ------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
-| `BACKUP_MOUNTS: manual`       | No container creation, and the backup container sees only what you mount. | You add a mount for every volume you back up.                          |
-| Data mounted `:ro`            | The backup container can't change or delete what it protects.             | An in-place restore needs a one-off container, see [restore](restore). |
-| Internal network + proxy      | Nothing can be sent out, and only the allowed Docker calls get through.   | A remote location, notifications or pings need a second network.       |
-| `read_only: true` and `tmpfs` | Nothing can be written to the image, only to the volumes you give it.     | None for a normal setup.                                               |
-| `cap_drop: ALL`               | No capability is left, besides the one that is added back.                | `DAC_READ_SEARCH` is needed to read files of other users.              |
-| `no-new-privileges`           | A process can't gain more privileges than it has.                         | None.                                                                  |
-| `pids_limit`                  | Limits what a runaway process can do.                                     | A very large number of parallel jobs needs a higher value.             |
+- **A socket proxy** like [`wollomatic/socket-proxy`](https://github.com/wollomatic/socket-proxy) lets only the Docker
+  calls through that the tool needs. Only use it with `manual`: a proxy that allows creating containers limits nothing.
+- **An internal network** means nothing can be sent out. Remote locations, notifications and pings need a second
+  network.
+- **`read_only`, `cap_drop` and `no-new-privileges`** leave the container only the volumes you give it.
 
-Hooks run in the containers you name, with `exec`, so a hook is as powerful as the container it runs in. Keep
-`backup.pre` and `backup.post` to what the job needs, and don't set labels on containers you don't trust: a label is a
-request to back up that container, and the hooks it carries run there.
+### The Docker calls
 
-## Restricting the Docker API
-
-A proxy in front of the Docker socket can limit which calls get through, and `DOCKER_HOST` points the backup container
-at it. The [`hardened` example](https://github.com/MauriceNino/backup/tree/main/examples/hardened) uses
-[`wollomatic/socket-proxy`](https://github.com/wollomatic/socket-proxy), which allows requests by regular expression and
-runs as a non-root user. The backup container reaches only the proxy, over a network with no way out, and never touches
-the socket itself.
-
-In `manual` mode the calls the tool makes are:
+With `manual`, the tool needs:
 
 - `GET /version`, `/containers/json`, `/containers/{id}/json`, `/events` and `/exec/{id}/json`
 - `POST /containers/{id}/exec` and `/exec/{id}/start`, for hooks and dumps
-- `POST /containers/{id}/stop` and `/start`, for `backup.stop` and for restoring in place
+- `POST /containers/{id}/stop` and `/start`, for `backup.stop` and restoring in place
 
-Leave out what you don't use: without the `exec` entries only hooks and dumps fail (with a message that points at the
-allowlist), without `stop` and `start` only `backup restore --in-place` and `backup.stop` do. Put the names of the
-containers into the `exec` pattern (`containers/(shop-db-1|shop-web-1)/exec`) and nothing else on the host can be exec'd
-into, even if the backup container is compromised. The example does this.
+Leave out what you don't use. Limit `exec` to the containers that need it (`containers/(shop-db-1|shop-web-1)/exec`),
+and nothing else on the host can be exec'd into.
 
-`auto` mode needs, on top of these, `POST /containers/create`, `/containers/{id}/attach`, `/wait`, `/kill` and
-`DELETE /containers/{id}`. Creating a container with any mount is root on the host, so a proxy that allows it limits
-nothing that matters: use a proxy with `manual`, not with `auto`.
+`auto` also needs `POST /containers/create`, `/containers/{id}/attach`, `/wait`, `/kill` and `DELETE /containers/{id}`.
+
+## Hooks
+
+A hook runs with the full power of the container it runs in, and labels on a container decide which hooks run. Don't set
+backup labels on containers you don't trust.
 
 ## Credentials
 
-- Keep the password of the repository in a Docker secret (`password_file`) and give each location its own credentials,
-  with only the rights it needs. A backup container that can write to a repository can also delete from it, so use a
-  bucket policy or a REST server in append-only mode if the host isn't fully trusted.
-- Put the repository on another disk than the data, or it protects against nothing when that disk fails.
-- `backup config` and the logs never print secrets, and restic gets them through its environment, never the command
-  line.
+- Keep the repository password in a Docker secret, and give each location its own credentials with only the rights it
+  needs.
+- A backup container that can write to a repository can also delete from it. If the host isn't fully trusted, use an
+  append-only REST server or a bucket policy that prevents deletes.
+- Secrets never show up in `backup config`, the logs or restic's command line.
 
 ## Running as a fixed user
 
-The image runs as root, because backups have to read files of any owner. If all the data you back up is readable by one
-user, you can run the container as that user, and drop `DAC_READ_SEARCH`:
+The image runs as root so it can read files of any owner. If all data you back up belongs to one user, run as that user
+and drop `DAC_READ_SEARCH`:
 
 ```yaml
 backup:
-  image: ghcr.io/mauricenino/backup:latest
   user: '1000:1000'
   group_add:
     - '999' # the group of the Docker socket: stat -c %g /var/run/docker.sock
-  volumes:
-    - backup-state:/state
-    - backup-cache:/cache
 ```
 
-Then:
-
-- The `/state` and `/cache` volumes have to be writable for that user. A new named volume is created with the owner of
-  the image's directory, so `chown` it once: `docker run --rm -v backup-state:/state alpine chown 1000:1000 /state`.
-- Local repositories (`/repos/...`) and the restore directory have to be writable by the user too.
-- Restoring in place can only write what the user is allowed to write, and files get the user's ownership.
-- Helper containers run as that user too.
+`/state`, `/cache`, local repositories and `/restore` then have to be writable for that user
+(`docker run --rm -v backup-state:/state alpine chown 1000:1000 /state`), and restored files belong to it.

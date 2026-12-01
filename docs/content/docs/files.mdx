@@ -1,0 +1,66 @@
+---
+title: Back up files
+description: Back up the volumes of a container, or only parts of them
+---
+
+`backup.enable` backs up every volume and bind mount of a container. Nothing has to be mounted into the backup
+container.
+
+```yaml title="docker-compose.yml"
+services:
+  app:
+    image: my-web-app:latest
+    volumes:
+      - uploads:/var/www/uploads
+    labels:
+      backup.enable: 'true'
+```
+
+<Callout type="warn">
+  Only volumes and bind mounts are backed up, not the container's own file system. Keep the data you care about on a
+  volume.
+</Callout>
+
+## Only some folders
+
+`backup.paths` limits the backup to some paths, as the container sees them:
+
+```yaml
+labels:
+  backup.enable: 'true'
+  backup.paths: /var/www/uploads,/etc/app
+```
+
+## Leaving files out
+
+`backup.exclude` takes
+[restic exclude patterns](https://restic.readthedocs.io/en/stable/040_backup.html#excluding-files):
+
+```yaml
+labels:
+  backup.enable: 'true'
+  backup.exclude: 'cache,logs,*.tmp'
+```
+
+- A pattern without a `/` (`cache`, `*.tmp`) matches at any depth.
+- A pattern with a `/` (`plugins/*.jar`) starts at the backed-up path.
+- A `!` brings back what an earlier pattern left out: `*.jar,!plugins/*.jar` keeps only the plugins.
+
+An `exclude` in the [job defaults](./configuration.mdx#job-defaults) applies to every container.
+
+## Apps that write while they are backed up
+
+Files that change while they are read can end up inconsistent. Either pause the app with a [hook](./hooks.mdx), or
+[stop the container](./hooks.mdx#stopping-containers) during the backup. For databases, back up a
+[dump](./databases.mdx) instead of the files.
+
+<Accordions>
+<Accordion title="Details">
+
+- Lists in labels are separated by commas or new lines.
+- Each path in `backup.paths` has to be absolute and lie inside one of the container's mounts.
+- To control exactly what the backup container can read, mount the data yourself: see
+  [Mounting the data yourself](./security.mdx#mounting-the-data-yourself).
+
+</Accordion>
+</Accordions>

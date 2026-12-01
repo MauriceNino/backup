@@ -1,25 +1,26 @@
 {
   "pages": [
-    "---Start---",
+    "---Get started---",
     "index",
     "getting-started",
-    "concepts",
     "examples",
     "---Guides---",
+    "files",
+    "databases",
     "locations",
     "schedules",
-    "stdin",
-    "stopping",
     "hooks",
     "notifications",
-    "api",
     "restore",
+    "---Concepts---",
+    "how-it-works",
+    "security",
     "---Reference---",
     "labels",
     "configuration",
     "cli",
-    "---More---",
-    "security",
+    "api",
+    "maintenance",
     "faq"
   ]
 }

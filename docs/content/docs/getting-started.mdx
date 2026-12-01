@@ -1,20 +1,73 @@
 ---
-title: Getting started
-description: Back up a web app and its database with one backup container
+title: Quickstart
+description: Back up a web app and its database in five minutes
 ---
 
-This sets up the backup container next to a web app and a database, with one local location.
+This backs up a web app and its Postgres database to a local directory: the database every hour, the app's files every
+night.
 
-## 1. Add the backup container
+<Steps>
+<Step>
+
+### Add the backup container
+
+Add this service to your `docker-compose.yml`, together with the secret and volumes below it:
 
 ```yaml title="docker-compose.yml"
 services:
+  backup:
+    image: ghcr.io/mauricenino/backup:latest
+    environment:
+      BACKUP_LOCATIONS: |
+        local:
+          repository: /repos/local
+          password_file: /run/secrets/restic-password
+      BACKUP_JOBS: |
+        defaults:
+          schedule: '0 4 * * *'
+          retention: { daily: 3, weekly: 2, monthly: 2 }
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - backup-local:/repos/local
+      - backup-state:/state
+      - backup-cache:/cache
+    secrets:
+      - restic-password
+
+secrets:
+  restic-password:
+    file: ./restic-password.txt
+
+volumes:
+  backup-local:
+  backup-state:
+  backup-cache:
+```
+
+Then create the password:
+
+```bash
+openssl rand -base64 32 > restic-password.txt
+```
+
+<Callout type="warn">
+  This password encrypts your backups. Without it nobody can restore them, so keep a copy somewhere other than this
+  host.
+</Callout>
+
+</Step>
+<Step>
+
+### Label the containers to back up
+
+Add labels to the containers you want to back up. In this example, a web app and its database:
+
+```yaml title="docker-compose.yml"
+name: shop
+
+services:
   db:
     image: postgres:17
-    environment:
-      POSTGRES_PASSWORD: change-me
-    volumes:
-      - db:/var/lib/postgresql/data
     labels:
       backup.enable: 'true'
       backup.stdin.preset: postgres
@@ -26,62 +79,12 @@ services:
       - uploads:/var/www/uploads
     labels:
       backup.enable: 'true'
-
-  backup:
-    image: ghcr.io/mauricenino/backup:latest
-    environment:
-      # Where backups go
-      BACKUP_LOCATIONS: |
-        local:
-          repository: /repos/local
-          password_file: /run/secrets/restic-password
-      # What every job inherits, so the containers only set what differs
-      BACKUP_JOBS: |
-        defaults:
-          schedule: '0 4 * * *'
-          retention: { daily: 3, weekly: 2, monthly: 2 }
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-      # Where the backups go. Better put them on a different disk than the data, see "Local directory" in the docs
-      - backup-local:/repos/local
-      # Results of the runs and restic's cache
-      - backup-state:/state
-      - backup-cache:/cache
-    secrets:
-      - restic-password
-
-secrets:
-  restic-password:
-    file: ./restic-password.txt
-
-volumes:
-  db:
-  uploads:
-  backup-local:
-  backup-state:
-  backup-cache:
 ```
 
-<Callout type="warn">
-  The password of the restic repository encrypts all backups. Without it they can't be restored, so keep a copy outside
-  of this host. The Docker socket gives the backup container control of the host, see [Security](security).
-</Callout>
+</Step>
+<Step>
 
-## 2. Describe where backups go
-
-The two variables of the `backup` service above hold YAML. `BACKUP_LOCATIONS` is a map of locations, here one local
-repository with its password in a Docker secret. `BACKUP_JOBS` has the `defaults` that every job inherits, so a
-container only sets what differs (the `db` service above runs hourly, everything else uses the nightly default).
-
-With a single location, containers use it without naming it. [Locations](configuration#locations) lists the settings of
-a location, and [Configuration](configuration) explains how job defaults, locations and labels merge.
-
-<Callout>
-  Prefer a file? The same sections can be put in a `backup.yml` that you mount at `/config/backup.yml`, see [the
-  configuration file](configuration#the-configuration-file).
-</Callout>
-
-## 3. Check it, then run it
+### Start it and check what it found
 
 ```bash
 docker compose up -d
@@ -94,21 +97,46 @@ shop-app  shop-app-1  files     0 4 * * *  2026-12-01 04:00  never     local
 shop-db   shop-db-1   postgres  @hourly    2026-11-30 13:00  never     local
 ```
 
-`backup jobs` lists what was found and checks every job, and a typo in a label is an error instead of being ignored.
-`backup config` shows every effective setting and where it came from. See the [CLI reference](cli).
+If a label has a typo, the job shows up here with the problem.
 
-The volumes of `app` are not mounted into the backup container. A short-lived helper container with the mounts of `app`
-reads them for each run, see [Reading the data](concepts#reading-the-data).
+</Step>
+<Step>
 
-The container runs the jobs on their schedules, and nothing runs right at startup. To try a job now:
+### Run a backup and look at it
+
+Backups run on their schedule. To run one now and see what it saved:
 
 ```bash
 docker compose exec backup cli run shop-app
+docker compose exec backup cli files shop-app
 ```
 
-Every container that you want to back up needs its data mounted into the backup container, see
-[Reading the data](concepts#reading-the-data). To get files back, see [Listing and restoring](restore). Add
-[hooks](hooks) to containers that need to be quiet while they are backed up.
+</Step>
+</Steps>
 
-Databases are backed up with a [dump](stdin) of their own, as the `db` service above, and restored with
-`backup restore`.
+That's it. Both containers are now backed up on schedule.
+
+## What you just set up
+
+- `BACKUP_LOCATIONS` says where backups go, here one local repository.
+- `BACKUP_JOBS` holds the `defaults` every container inherits: nightly, keeping 3 daily, 2 weekly and 2 monthly
+  snapshots. A container only sets what's different, like the hourly schedule of `db`.
+- `backup.enable` backs up all volumes of a container. `backup.stdin.preset: postgres` backs up a dump of the database
+  instead of its files.
+
+## Next steps
+
+<Cards>
+  <Card title="Restore a backup" href="/docs/restore">
+    Try it now, before you need it.
+  </Card>
+  <Card title="Add a remote location" href="/docs/locations">
+    So a dead disk or host doesn't take the backups with it.
+  </Card>
+  <Card title="Get notified" href="/docs/notifications">
+    Hear about it when a backup fails.
+  </Card>
+  <Card title="Examples" href="/docs/examples">
+    Complete setups for common stacks.
+  </Card>
+</Cards>

@@ -1,107 +1,96 @@
 ---
-title: Hooks and the run lifecycle
-description: Run commands before and after a backup, and what happens when something fails
+title: Hooks and stopping
+description: Pause an app with commands around the backup, or stop its container
 ---
 
-A **run** is one execution of a job. Hooks are commands that run at fixed points of it, for example to flush a game
-server's world to disk before the backup and resume saving afterwards.
+Files that change while they are read can end up inconsistent. If the app can pause writing, use hooks. If it can't,
+stop the container.
 
-## The run lifecycle
+## Hooks
 
-1. **`pre`** hooks, in order.
-2. If `backup.stop` is set, the container (and `backup.stop.with`) is [stopped](stopping).
-3. The snapshot, or the stdin backup, is saved to the primary [location](locations) and to every location in `direct`
-   mode. Then the stopped containers are started again.
-4. **`post`** hooks. `when` sees the result of steps 1 to 3. This is where an app is resumed (unlock tables, turn saving
-   back on), as early as possible.
-5. The snapshot is copied to every location in `copy` mode.
-6. `restic forget` applies the retention of the job on each location that was written to.
-7. **`final`** hooks. `when` sees the result of the whole run, including the copies. This is where notifications and
-   webhooks belong.
+Hooks are commands that run in the container around its backup:
 
-A location with a [schedule of its own](schedules#per-location-schedules) isn't part of this run. A copy-only run for it
-has no hooks at all.
-
-The rules:
-
-- A failing `pre` command stops the run before the backup, and the run counts as failed. `post` and `final` hooks still
-  run, so a `post` command with the default `when=always` reliably undoes what a `pre` hook did.
-- A failing `post` command fails the run, because the app may not have been resumed. A failing `final` command only
-  turns a successful run into a warning, since the backup itself exists.
-- When the backup container is stopped (`SIGTERM`) during a run, the running restic is interrupted, the run counts as
-  failed with the error `interrupted`, and the `post` and `final` hooks still run before the container exits. Give it
-  time with `stop_grace_period` in the Compose file: a running hook is waited for, not interrupted.
-- A run result is `success`, `warning` or `failure`. A snapshot that is missing some files because they couldn't be read
-  is a `warning`, and so is a location that failed but has `on_error: warn`. Everything else that goes wrong is a
-  `failure`.
-
-## Writing hooks
-
-Each phase is a multiline string with one command per line. `#` comments a line out. Commands run through `sh -c` inside
-the container of the job.
-
-```yaml
+```yaml title="docker-compose.yml"
 labels:
+  backup.enable: 'true'
   backup.pre: |
     mc-rcon save-off
     mc-rcon "save-all flush"
-    [on-error=continue] mc-rcon say "Backup starting"
   backup.post: |
     mc-rcon save-on
-  backup.final: |
-    [in=backup, when=failure] curl -fsS -d "Backup of $$BACKUP_JOB failed" https://ntfy.example.com/backups
 ```
 
-<Callout>
-  Compose replaces `$VARIABLE` in the Compose file itself, so write `$$` for a dollar sign that the hook should see:
-  `$$BACKUP_JOB`. In a YAML file of the backup container (`backup.yml`) a single `$` is enough.
-</Callout>
+| Label          | Runs                                                                      |
+| -------------- | ------------------------------------------------------------------------- |
+| `backup.pre`   | Before the backup. If one fails, nothing is backed up and the run fails.  |
+| `backup.post`  | Right after the snapshot, even if something failed. Resume the app here.  |
+| `backup.final` | At the very end, after the uploads to other locations. Good for webhooks. |
 
-An optional `[key=value, ...]` block in front of a command sets options for that command:
+One command per line, run with `sh -c`. Lines starting with `#` are comments.
 
-| Option     | Phases      | Values                                                                                             |
-| ---------- | ----------- | -------------------------------------------------------------------------------------------------- |
-| `when`     | post, final | `success`, `warning`, `failure`, combined with `+` (`success+warning`), or `always` (default).     |
-| `on-error` | pre         | `abort` (default): a failing command fails the run. `continue`: it is only logged.                 |
-| `in`       | all         | `container` (default, `docker exec` in the job's container) or `backup` (in the backup container). |
-| `user`     | all         | The user for `docker exec`.                                                                        |
-| `timeout`  | all         | How long to wait, like `30s` or `10m`. Default `5m`.                                               |
-| `shell`    | all         | `false` splits the line shell-style and runs it without a shell, for images that have none.        |
+<Callout>In a Compose file, write `$$` for a `$` the hook should see (`$$BACKUP_JOB`), or Compose replaces it.</Callout>
 
-A line only has options when it starts with `[` directly followed by an option name, so shell tests like
-`[ -f /x ] && ...` still work. Mistakes in the options (an unknown value, `when` in a `pre` hook) are reported by
-`backup jobs` and the job doesn't run.
+### Options
 
-Setting a phase on a container replaces the default for that phase as a whole, lines are not merged. Defaults for all
-containers are set with `pre`, `post` and `final` in the [job defaults](configuration#job-defaults), for example a
-global failure webhook as a `final` hook with `in=backup`.
+Put options in brackets in front of a command:
 
-<Callout type="warn">
-  The Docker API can't kill a command in a container. When a command in a container hits its `timeout`, the run stops
-  waiting for it and counts it as failed, but the command may keep running in the container. Commands in the backup
-  container (`in=backup`) are killed.
-</Callout>
+```yaml
+backup.pre: |
+  [on-error=continue] mc-rcon say "Backup starting"
+backup.final: |
+  [in=backup, when=failure] curl -fsS -d "Backup of $$BACKUP_JOB failed" https://ntfy.example.com/backups
+```
 
-## What hooks can see
+| Option     | Values                                                                                              |
+| ---------- | --------------------------------------------------------------------------------------------------- |
+| `when`     | `post` and `final` only: `success`, `warning`, `failure`, combined with `+`, or `always` (default). |
+| `on-error` | `pre` only: `abort` (default) fails the run, `continue` only logs the error.                        |
+| `in`       | `container` (default) or `backup` to run in the backup container, with its environment.             |
+| `user`     | The user to run as in the container.                                                                |
+| `timeout`  | Like `30s` or `10m`. Default `5m`.                                                                  |
+| `shell`    | `false` runs the command without a shell, for images that have none.                                |
 
-Every hook gets these variables, in the container and in the backup container:
+Every hook gets `BACKUP_JOB`, `BACKUP_PHASE`, `BACKUP_RESULT` (not in `pre`), `BACKUP_SNAPSHOT_ID` and `BACKUP_ERROR`.
+Its output goes to the log of the backup container.
 
-| Variable             | Value                                                      |
-| -------------------- | ---------------------------------------------------------- |
-| `BACKUP_JOB`         | The name of the job.                                       |
-| `BACKUP_PHASE`       | `pre`, `post` or `final`.                                  |
-| `BACKUP_RESULT`      | `success`, `warning` or `failure`. Not set in `pre` hooks. |
-| `BACKUP_SNAPSHOT_ID` | The id of the snapshot, if one was made.                   |
-| `BACKUP_ERROR`       | What went wrong, if anything.                              |
+Hooks in the [job defaults](./configuration.mdx#job-defaults) apply to every container, for example a `final` hook with
+`in=backup` that reports every failure. A container that sets a phase replaces the default for that phase.
 
-Commands with `in=backup` also see the environment of the backup container, so a URL or token set there as an
-environment variable is available to them. Commands in the container only see the container's own environment and the
-variables above.
+## Stopping containers
 
-For notifications, prefer the [`notifications:` setting](notifications) over a `curl` in a hook. The hook is for
-anything else.
+For apps that can't pause, `backup.stop` stops the container during the backup and starts it again afterwards:
 
-## Failures and the log
+```yaml title="docker-compose.yml"
+services:
+  files:
+    image: my-app
+    labels:
+      backup.enable: 'true'
+      backup.stop: 'true'
+      backup.stop.with: worker
+```
 
-The output of every hook goes to the log of the backup container (`docker compose logs backup`), together with the
-phase, the command and why it failed (`exit code 1`, `timed out after 5m`, or the Docker error).
+`backup.stop.with` stops other services of the same Compose project along with it, like a worker that writes to the same
+data. They are stopped in the order listed, then the container, and started again in reverse order. The run waits until
+each is healthy.
+
+If the backup container crashes while containers are stopped, it starts them again when it comes back. Keep `/state` on
+a volume for this.
+
+<Accordions>
+<Accordion title="Details">
+
+- A failing `post` hook fails the run, since the app may not have been resumed. A failing `final` hook only makes it a
+  warning.
+- When a command in a container times out, the run stops waiting, but the command may keep running in the container.
+  Docker can't kill it. Commands with `in=backup` are killed.
+- Hooks in the container need it to be running.
+- When the backup container is stopped during a run, restic is interrupted, the run fails, and the `post` and `final`
+  hooks still run. Give it time with `stop_grace_period`.
+- A container that can't be started again fails the run. One that starts but isn't healthy after five minutes is a
+  warning.
+- `backup.stop` doesn't work with database dumps, since a stopped container can't run the dump. `sqlite:` is the
+  exception.
+
+</Accordion>
+</Accordions>

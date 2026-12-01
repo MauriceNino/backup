@@ -1,196 +1,95 @@
 ---
-title: Listing and restoring
-description: Find a snapshot, browse its files and restore them, into a directory or in place
+title: Restoring
+description: Find a snapshot, look at its files, and get them back
 ---
 
-Every backup is a restic snapshot. `backup snapshots` lists them, `backup files` browses one, and `backup restore` puts
-files back. All of them show and use the paths of the container that was backed up (`/var/www/uploads/...`), not the
-paths inside the backup container (`/sources/uploads/...` when you mounted the data there yourself), and they all work
-through `docker compose exec backup cli ...`.
+All commands run in the backup container, and use the paths as the app sees them (`/var/www/uploads/...`).
 
-## Finding a snapshot
+## Find a snapshot
 
 ```bash
-docker compose exec backup cli snapshots            # all jobs, all locations
-docker compose exec backup cli snapshots shop-app   # one job, in the locations it uses
-docker compose exec backup cli snapshots shop-app --location s3
+docker compose exec backup cli snapshots shop-app
 ```
 
 ```text
 ID        TIME              JOB       LOCATION  SIZE
-e286b073  2026-11-30 17:22  shop-app  local     26 B
-322e6f21  2026-11-30 17:23  shop-app  local     30 B
+e286b073  2026-11-29 04:00  shop-app  local     1.2 GiB
+322e6f21  2026-11-30 04:00  shop-app  local     1.2 GiB
 ```
 
-Times are in the time zone of the container (`TZ`). The size is what the snapshot holds before deduplication.
+Wherever a command takes a snapshot, you can give:
 
-Wherever a command takes a `SNAPSHOT`, you can give:
+| You write                   | You get                                             |
+| --------------------------- | --------------------------------------------------- |
+| `latest`                    | The newest snapshot. This is the default.           |
+| `322e6f21`                  | The snapshot with this id, or a unique start of it. |
+| `2026-11-29`                | The newest snapshot from that day.                  |
+| `2026-11-29 04:00`          | The newest snapshot at or before that time.         |
+| `yesterday`, `today 12:30`  | The same, relative to today.                        |
+| `3 days ago`, `2 hours ago` | The newest snapshot from before that.               |
 
-| Form                                   | Picks                                                                                      |
-| -------------------------------------- | ------------------------------------------------------------------------------------------ |
-| `322e6f21`                             | The snapshot with this id, the first characters are enough as long as they are unique.     |
-| `latest`                               | The newest snapshot. This is the default.                                                  |
-| `2026-11-29`                           | The newest snapshot at or before the **end** of that day.                                  |
-| `2026-11-29 04:00`, `2026-11-29T04:00` | The newest snapshot at or before that time.                                                |
-| `yesterday 04:00`, `today 12:30`       | The same, relative to now. `yesterday` alone is the end of yesterday.                      |
-| `3 days ago`, `2 hours ago`            | The newest snapshot from before that long ago. Units: `minutes`, `hours`, `days`, `weeks`. |
-
-If nothing is old enough, the error tells you when the oldest snapshot is.
-
-## Browsing a snapshot
+## Look at the files
 
 ```bash
-docker compose exec backup cli files shop-app                       # the latest, everything
-docker compose exec backup cli files shop-app 2026-11-29            # the state at the end of that day
-docker compose exec backup cli files shop-app latest /var/www/uploads/img
-docker compose exec backup cli diff shop-app e286b073 322e6f21     # what changed
+docker compose exec backup cli files shop-app                         # the latest snapshot
+docker compose exec backup cli files shop-app yesterday /var/www/uploads
+docker compose exec backup cli diff shop-app e286b073 322e6f21        # what changed
 ```
 
-```text
--rw-r--r--           8 2026-11-30 17:22  /app/conf.json
--rw-r--r--          10 2026-11-30 17:20  /etc/app/app.conf
-drwxr-xr-x             2026-11-30 17:22  /var/www/uploads/img
-```
+## Restore into a directory
 
-`backup diff` prints `+` for added, `-` for removed and `M` for modified files, and a summary.
+The safe way: nothing that is running is touched. Mount a directory at `/restore` in the backup container:
 
-All of these read from the primary location of the job. `--location` reads from another one, which is how to look at a
-copy.
-
-## Restoring into a directory
-
-This is the safe default: nothing that runs is touched. Mount a directory into the backup container for the result:
-
-```yaml
+```yaml title="docker-compose.yml"
 backup:
   volumes:
     - ./restore:/restore
 ```
 
 ```bash
-docker compose exec backup cli restore shop-app                  # the latest snapshot, everything
-docker compose exec backup cli restore shop-app yesterday --path /var/www/uploads/img
+docker compose exec backup cli restore shop-app yesterday
+docker compose exec backup cli restore shop-app yesterday --path /var/www/uploads/logo.png
 ```
 
-The files land below the directory with the paths of the container: `./restore/var/www/uploads/img/...`. `--to DIR`
-picks another directory, and `--path` (repeat it for more) restores only parts of the snapshot, given as paths of the
-container. A path can be a file, a folder, or something above several of the backed up folders.
+The files land in `./restore` with their full paths: `./restore/var/www/uploads/logo.png`. `--path` restores only part
+of the snapshot.
 
-Before it does anything, the command prints what it is going to do. `--dry-run` stops there. If files that it would
-overwrite exist, it asks first, `--yes` answers for you (and is needed when there is no terminal).
+## Restore in place
 
-## Restoring in place
-
-`--in-place` replaces the data of the container itself:
+`--in-place` puts the data straight back into the container:
 
 ```bash
-docker compose exec backup cli restore shop-app 2026-11-29 --in-place
+docker compose exec backup cli restore shop-app yesterday --in-place
 ```
 
-What happens:
+The container is stopped, the data is restored into a temporary folder and swapped in, and the container is started
+again. The old data is kept in a `.before-restore-<time>` folder, so you can go back. Delete it once you've checked the
+result, or the next backup includes it.
 
-1. The container is stopped, if it is running (with its own stop timeout).
-2. Each folder is restored into a temporary folder next to the live data (`.restore-<time>`, on the same file system).
-3. Only when that worked, what is there now is **moved aside**, and the restored data is moved in. If the restore fails,
-   nothing was replaced.
-4. The container is started again.
+Every restore shows what it's going to do and asks first. `--dry-run` only shows it.
 
-What was there before stays: for a whole folder, in a folder called `.before-restore-<time>` inside it (the folder can
-be a mount point, so it can't be renamed), and for a single `--path` next to it, as `<name>.before-restore-<time>`. This
-keeps files that the backup left out (see `backup.exclude`) too. Remove them once you have checked the result, as the
-next backup would include them. `--no-keep` deletes the old data instead.
-
-The command asks for a confirmation, and `--yes` skips it. If something fails after the container was stopped, it stays
-stopped and the message says so, since starting an app on half-restored data is worse than a stopped one.
-
-<Callout type="warn">
-  In place needs the Docker API to stop and start the container, and it needs the job to exist on this host. Only the
-  container itself is stopped: containers that depend on it keep running (`backup.stop.with` is not used for restores).
-</Callout>
-
-### Where the restore writes
-
-Backups only ever read the data. An in-place restore is the one thing that writes to it, and where it writes depends on
-how the backup container gets at the data (see [Reading the data](concepts#reading-the-data)):
-
-- **In a helper container** (the default, when you didn't mount the data into the backup container). The swap runs in a
-  helper container with the mounts of the container that is restored, this time writable, and it is removed afterwards.
-  There is nothing to prepare. If the container itself mounts the data read-only, the restore refuses and suggests
-  `--to`.
-- **Through mounts of the backup container** (`BACKUP_MOUNTS=manual`, or when you mounted the data yourself). Mount the
-  data read-only (`:ro`), which is the recommended setup there: a backup container that can't write can't damage the
-  data you are protecting, whatever goes wrong. It works either way:
-  - **The mount is read-write.** The restore just runs (after its confirmation).
-  - **The mount is read-only.** Nothing is touched. The command stops and prints a one-off command that does the same
-    restore in a container where the data is mounted a second time, writable. A dry run (`--dry-run`) says the same, so
-    you find out before you need it.
-
-```text
-The backup container mounts /sources/uploads read-only, so it can't restore into it. Run the restore in a one-off
-container where the mounts are writable, from the folder of your Compose file:
-
-  docker compose run --rm --use-aliases -v shop_uploads:/writable/uploads:rw backup restore shop-app e286b073 --in-place
-
-(Or mount the data read-write in the backup container, then this command restores right away.)
-```
-
-Run it as printed. A writable mount of the same data is preferred over a read-only one, which is why it works while the
-Compose file keeps its `:ro`. `--use-aliases` gives the one-off container the name of the backup service. Nothing else
-changes: it uses the same configuration, state and repositories.
-
-<Callout>
-  If the container itself mounts the data read-only, there is nothing to work around: an in-place restore refuses and
-  suggests `--to` instead. Backups are not affected by any of this.
-</Callout>
-
-## Recipes
-
-### A whole container's data
+## A database
 
 ```bash
-docker compose exec backup cli snapshots shop-app
-docker compose exec backup cli restore shop-app 2026-11-29 --dry-run
-docker compose exec backup cli restore shop-app 2026-11-29 --in-place   # or the one-off command it prints
+docker compose exec backup cli restore shop-db yesterday
 ```
 
-Or into a directory first and compare, then copy what you need.
+The dump is loaded into the running database. See [Back up databases](./databases.mdx#restoring).
 
-### One file or folder
+## A container that's gone
+
+Snapshots of removed containers can still be listed and restored into a directory, by the job's name:
 
 ```bash
-docker compose exec backup cli files shop-app latest /var/www/uploads/img
-docker compose exec backup cli restore shop-app "yesterday 04:00" --path /var/www/uploads/img/logo.png
+docker compose exec backup cli snapshots
+docker compose exec backup cli restore old-app --to /restore
 ```
 
-The file ends up in `./restore/var/www/uploads/img/logo.png`. To put it back into the running app, use `--in-place` with
-the same `--path`: the container is stopped for a moment, the file is swapped and the old one is kept next to it.
+To restore in place, create the container again first.
 
-### A database
+## A new host
 
-```bash
-docker compose exec backup cli restore shop-db --dry-run
-docker compose exec backup cli restore shop-db "yesterday 04:00"
-```
-
-The dump is loaded into the running database, see [Stdin backups](stdin#restoring-a-stdin-backup).
-
-### A container that no longer exists
-
-Everything but `--in-place` works with the name of the job alone, because the snapshots are tagged with it and remember
-where their data came from:
-
-```bash
-docker compose exec backup cli snapshots              # all jobs that have snapshots, also removed ones
-docker compose exec backup cli restore shop-app --to /restore
-```
-
-If the job isn't there any more, the location is the first of `locations` in the job defaults (or the only location).
-Name another with `--location`. To bring the container back, create it again with its volumes, then restore in place.
-
-### A new host (disaster recovery)
-
-All that is needed is the configuration of one location and the password of its repository. No Docker socket, no other
-containers, and not the state or cache of the old host:
+You need the configuration of one location and its password. Nothing else from the old host:
 
 ```bash
 docker run --rm \
@@ -206,57 +105,26 @@ docker run --rm \
   -v ./restic-password:/run/secrets/restic-password:ro \
   -v ./aws-secret:/run/secrets/aws-secret:ro \
   -v ./restore:/restore \
-  ghcr.io/mauricenino/backup:latest snapshots
-
-docker run ...same options... ghcr.io/mauricenino/backup:latest restore shop-app --to /restore
+  ghcr.io/mauricenino/backup:latest restore shop-app
 ```
 
-Or start the backup container from your old Compose file on the new host and use the commands above. Then create the
-volumes of your containers and copy the restored files in, or restore in place once the containers exist.
+Or start your old Compose file on the new host, and restore in place once the containers exist.
 
-<Callout type="warn">
-  Without the password of the repository there is no way to read the backups, whatever else you have. Keep a copy of it
-  outside of the host.
-</Callout>
+<Accordions>
+<Accordion title="Details">
 
-## Removing jobs that are gone
+- `snapshots` lists every location of the job. `files`, `diff` and `restore` read the primary; `--location s3` reads
+  another one.
+- Listing and restoring into a directory don't need Docker access. Restoring in place and into a database do.
+- `--to DIR` restores into another directory than `/restore`. `--yes` skips the question, and is needed without a
+  terminal.
+- `--no-keep` deletes the old data instead of keeping it in `.before-restore-<time>`.
+- With several folders, they are restored one after the other. If one fails, the earlier ones are already replaced.
+- If something fails after the container was stopped, it stays stopped, since starting an app on half-restored data is
+  worse.
+- `backup.stop.with` services aren't stopped for a restore.
+- If you mounted the data into the backup container read-only, see
+  [Restoring in place with read-only mounts](./security.mdx#restoring-in-place-with-read-only-mounts).
 
-Retention is applied after each backup of a job, so the snapshots of a container you removed are never forgotten: no
-backup runs for it any more. `backup forget-job` removes them:
-
-```bash
-docker compose exec backup cli forget-job old-app --dry-run      # what would go
-docker compose exec backup cli forget-job old-app                # ask, then forget it in all locations
-docker compose exec backup cli forget-job --unseen-for 90        # every job that is gone and has no snapshot for 90 days
-```
-
-```text
-JOB      LOCATION  SNAPSHOTS  NEWEST
-old-app  local     12         2026-08-30 04:00
-old-app  s3        12         2026-08-30 04:00
-```
-
-- A job that still exists on this host is refused, as its next backup would start from scratch. `--force` overrides
-  that.
-- With `--unseen-for`, a job counts as gone when it is not on this host **and** its newest snapshot in all the looked at
-  locations is older than the given days. A container that is only stopped is also not found (unless
-  `BACKUP_INCLUDE_STOPPED=true`), so pick a number of days that is longer than you ever keep one stopped.
-- If any location can't be read, nothing is removed, because a job could look old only because its recent snapshots are
-  in the location that failed. `--location` limits it to one location.
-- Forgetting only marks the snapshots as gone. The space comes back with the next [prune](schedules#prune-and-check), or
-  right away with `--prune`.
-
-<Callout type="warn">
-  This can't be undone. Without the snapshots there is nothing to restore from, so look at the `--dry-run` first.
-</Callout>
-
-## Anything else: raw restic
-
-```bash
-docker compose exec backup cli restic s3 snapshots
-```
-
-`backup restic LOCATION ARGS...` runs restic with the repository and credentials of that location. Snapshots keep the
-paths as the backup container read them there (`/var/www/uploads/...` for data read in a helper container,
-`/sources/...` for data you mounted into it), and carry tags: `job:<name>` and `src:<backup path>=<container path>` for
-each folder, which is where the paths of the container come from.
+</Accordion>
+</Accordions>
