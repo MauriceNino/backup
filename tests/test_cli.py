@@ -11,7 +11,7 @@ from backup.config.model import GlobalConfig
 from backup.config.types import Schedule
 from backup.jobs import Job, build_jobs
 from backup.render import next_run_text
-from backup.state import JobState, StateStore
+from backup.state import JobState, PartState, StateStore
 from backup.targets import Target
 
 ENV = {
@@ -124,6 +124,14 @@ def test_healthcheck(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None
 
     assert main(["healthcheck"], env) == 1
     assert "shop-db: the last run failed (disk full)" in capsys.readouterr().err
+
+
+def test_healthcheck_reports_a_failed_prune(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    env = {**ENV, "BACKUP_STATE_DIR": str(tmp_path)}
+    StateStore(tmp_path).put_maintenance("local", {"prune": PartState(last_result="failure", last_error="locked")})
+
+    assert main(["healthcheck"], env) == 1
+    assert "prune of local: the last run failed (locked)" in capsys.readouterr().err
 
 
 def test_healthcheck_with_an_invalid_configuration(capsys: pytest.CaptureFixture[str]) -> None:

@@ -306,8 +306,9 @@ def cmd_healthcheck(env: Mapping[str, str]) -> int:
     config = _load(env)
     if config is None:
         return 1
+    store = StateStore(config.state_dir.value)
     found = health_problems(
-        StateStore(config.state_dir.value).all(), datetime.now().astimezone(), config.overdue_factor.value
+        store.all(), datetime.now().astimezone(), config.overdue_factor.value, maintenance=store.all_maintenance()
     )
     for problem in found:
         _err(problem + "\n")
