@@ -171,9 +171,10 @@ def _job_rows(settings: JobSettings) -> list[tuple[str, str, str]]:
         ("exclude", settings.exclude, _list(settings.exclude.value) if settings.exclude else None),
         ("stop", settings.stop, str(settings.stop.value).lower()),
         ("stop.with", settings.stop_with, _list(settings.stop_with.value) if settings.stop_with else None),
-        ("dump", settings.dump, None),
-        ("dump.command", settings.dump_command, None),
-        ("dump.restore", settings.dump_restore, None),
+        ("stdin.preset", settings.stdin_preset, None),
+        ("stdin.command", settings.stdin_command, None),
+        ("stdin.restore", settings.stdin_restore, None),
+        ("stdin.file-extension", settings.stdin_extension, None),
         ("pre", settings.pre, _first_line(settings.pre)),
         ("post", settings.post, _first_line(settings.post)),
         ("final", settings.final, _first_line(settings.final)),
@@ -308,7 +309,7 @@ def render_jobs(
         locations = ", ".join(
             loc.name + (f" ({loc.own_schedule.value})" if loc.own_schedule else "") for loc in s.locations
         )
-        what = s.dump.value if s.dump else "dump" if s.dump_command else "files"
+        what = s.stdin_preset.value if s.stdin_preset else "stdin" if s.stdin_command else "files"
         rows.append(
             (
                 job.name,

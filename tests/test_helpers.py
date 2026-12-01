@@ -91,7 +91,7 @@ def test_sqlite_helper_fails_for_a_missing_or_foreign_file(tmp_path: Path) -> No
 def test_the_helper_commands_are_dispatched(monkeypatch: pytest.MonkeyPatch) -> None:
     from backup import cli_helpers
     from backup.cli import main
-    from backup.dump import exec_argv
+    from backup.stdin import exec_argv
 
     seen: list[tuple[str, str | None, list[str]]] = []
 

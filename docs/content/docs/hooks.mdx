@@ -10,7 +10,7 @@ server's world to disk before the backup and resume saving afterwards.
 
 1. **`pre`** hooks, in order.
 2. If `backup.stop` is set, the container (and `backup.stop.with`) is [stopped](stopping).
-3. The snapshot, or the database dump, is saved to the primary [location](locations) and to every location in `direct`
+3. The snapshot, or the stdin backup, is saved to the primary [location](locations) and to every location in `direct`
    mode. Then the stopped containers are started again.
 4. **`post`** hooks. `when` sees the result of steps 1 to 3. This is where an app is resumed (unlock tables, turn saving
    back on), as early as possible.

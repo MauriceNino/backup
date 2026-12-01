@@ -37,7 +37,7 @@ be a volume. A restore in place (`backup restore --in-place`) does the same, exc
 container stopped on purpose.
 
 <Callout type="warn">
-  A stopped container can't run a dump, so `backup.stop` can't be combined with `backup.dump` or `backup.dump.command`
-  (SQLite dumps are fine, they don't run in the container). Stopping needs `POST` for `stop` and `start` in the [socket
+  A stopped container can't run a command, so `backup.stop` can't be combined with `backup.stdin.preset` or
+  `backup.stdin.command`. Stopping needs `POST` for `stop` and `start` in the [socket
   proxy](socket-proxy#what-is-allowed).
 </Callout>

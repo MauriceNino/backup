@@ -34,7 +34,7 @@ services:
       - db:/var/lib/mysql
     labels:
       backup.enable: 'true'
-      backup.dump: mariadb
+      backup.stdin.preset: mariadb
       backup.schedule: '0 3 * * *'
 
   # No labels: a cache doesn't need a backup

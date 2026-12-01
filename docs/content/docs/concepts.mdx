@@ -5,7 +5,8 @@ description: Jobs, locations and how the backup container reads the data of othe
 
 ## Jobs
 
-A **job** is what gets backed up together: the files of one container, or a database dump of one container.
+A **job** is what gets backed up together: the files of one container, or the output of a command in one container, like
+a database dump.
 
 A container with `backup.enable: 'true'` is one job. It is named after its Compose project and service
 (`shop-postgres`), or after the container when it isn't part of a Compose project. Set `backup.name` to choose another

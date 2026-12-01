@@ -17,7 +17,7 @@ services:
       - db:/var/lib/postgresql/data
     labels:
       backup.enable: 'true'
-      backup.dump: postgres
+      backup.stdin.preset: postgres
       backup.schedule: '@hourly'
 
   app:
@@ -134,4 +134,5 @@ Every container that you want to back up needs its data mounted into the backup 
 [Reading the data](concepts#reading-the-data). To get files back, see [Listing and restoring](restore). Add
 [hooks](hooks) to containers that need to be quiet while they are backed up.
 
-Databases are backed up with a [dump](dumps), as the `db` service above, and restored with `backup restore`.
+Databases are backed up with a [dump](stdin) of their own, as the `db` service above, and restored with
+`backup restore`.

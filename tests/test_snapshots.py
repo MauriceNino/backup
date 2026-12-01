@@ -132,6 +132,6 @@ class TestResolve:
             resolve_snapshot([], "latest", NOW)
 
 
-def test_dump_kind_of_a_snapshot() -> None:
-    assert snap("a", NOW, ("job:a", "dump:postgres")).dump == "postgres"
-    assert snap("a", NOW, ("job:a",)).dump is None
+def test_stdin_kind_of_a_snapshot() -> None:
+    assert snap("a", NOW, ("job:a", "stdin:postgres")).stdin == "postgres"
+    assert snap("a", NOW, ("job:a",)).stdin is None

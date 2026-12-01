@@ -7,7 +7,7 @@ from typing import Any
 from pydantic import TypeAdapter, ValidationError
 
 from backup.config.types import (
-    DumpPresetType,
+    FileExtensionType,
     ListType,
     Mode,
     NameType,
@@ -15,6 +15,7 @@ from backup.config.types import (
     PathListType,
     RetentionType,
     ScheduleType,
+    StdinPresetType,
     TextType,
     UrlType,
 )
@@ -52,9 +53,10 @@ KEYS: dict[str, KeySpec] = {
         _spec("exclude", ListType, inheritable=True),
         _spec("stop", bool, inheritable=True),
         _spec("stop.with", ListType, inheritable=True),
-        _spec("dump", DumpPresetType),
-        _spec("dump.command", TextType),
-        _spec("dump.restore", TextType),
+        _spec("stdin.preset", StdinPresetType),
+        _spec("stdin.command", TextType),
+        _spec("stdin.restore", TextType),
+        _spec("stdin.file-extension", FileExtensionType),
         _spec("pre", TextType, inheritable=True),
         _spec("post", TextType, inheritable=True),
         _spec("final", TextType, inheritable=True),

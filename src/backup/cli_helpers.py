@@ -1,5 +1,5 @@
-"""Commands that restic runs to get the data of a dump (`--stdin-from-command`). Not for people: they write the dump to
-stdout, and their exit code decides whether there is a snapshot."""
+"""Commands that restic runs to get the data of a stdin backup (`--stdin-from-command`). Not for people: they write the
+data to stdout, and their exit code decides whether there is a snapshot."""
 
 import argparse
 import sqlite3
@@ -38,7 +38,7 @@ def run_exec(container: str, user: str | None, command: list[str], env: Mapping[
     except BrokenPipeError:
         sys.stderr.write("the backup was stopped\n")
     except Exception as error:
-        sys.stderr.write(f"can't run the dump in {container}: {error}\n")
+        sys.stderr.write(f"can't run the command in {container}: {error}\n")
     return EXEC_FAILED
 
 

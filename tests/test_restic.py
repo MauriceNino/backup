@@ -18,7 +18,7 @@ from backup.restic import (
     stream_file,
     translate_excludes,
 )
-from backup.snapshots import dump_tag, source_tag
+from backup.snapshots import source_tag, stdin_tag
 
 
 class TestTranslateExcludes:
@@ -350,12 +350,12 @@ class TestCommandBackups:
         script = "import sys; sys.stdout.buffer.write(bytes(range(256)) * 4000)"
 
         outcome = repo.backup_command(
-            ["python3", "-c", script], "/job.sql", [job_tag("db"), dump_tag("postgres")], {"SOME": "thing"}
+            ["python3", "-c", script], "/job.sql", [job_tag("db"), stdin_tag("postgres")], {"SOME": "thing"}
         )
 
         assert outcome.snapshot_id
         [snapshot] = repo.snapshots("db")
-        assert snapshot.dump == "postgres"
+        assert snapshot.stdin == "postgres"
         assert snapshot.paths == ("/job.sql",)
         data = b"".join(stream_file(repo.location, snapshot.id, "/job.sql"))
         assert data == bytes(range(256)) * 4000

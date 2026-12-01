@@ -30,7 +30,7 @@ services:
       POSTGRES_PASSWORD: change-me
     labels:
       backup.enable: "true"
-      backup.dump: postgres
+      backup.stdin.preset: postgres
 
   app:
     image: my-web-app:latest

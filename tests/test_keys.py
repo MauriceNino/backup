@@ -16,9 +16,11 @@ from backup.errors import ConfigError
         ("on_error.s3", KeyRef("on-error", "s3")),
         ("stop", KeyRef("stop")),
         ("stop.with", KeyRef("stop.with")),
-        ("dump", KeyRef("dump")),
-        ("dump.command", KeyRef("dump.command")),
-        ("dump.restore", KeyRef("dump.restore")),
+        ("stdin.preset", KeyRef("stdin.preset")),
+        ("stdin.command", KeyRef("stdin.command")),
+        ("stdin.restore", KeyRef("stdin.restore")),
+        ("stdin.file-extension", KeyRef("stdin.file-extension")),
+        ("stdin.file_extension", KeyRef("stdin.file-extension")),
     ],
 )
 def test_parse_key(raw: str, expected: KeyRef) -> None:
@@ -26,7 +28,7 @@ def test_parse_key(raw: str, expected: KeyRef) -> None:
 
 
 @pytest.mark.parametrize(
-    "raw", ["schedul", "mode", "on-error", "stop.s3", "dump.s3", "paths.s3", "retention.", "unknown.s3", ""]
+    "raw", ["schedul", "mode", "on-error", "stop.s3", "stdin.preset.s3", "paths.s3", "retention.", "unknown.s3", ""]
 )
 def test_unknown_keys(raw: str) -> None:
     with pytest.raises(ConfigError, match="unknown key"):
@@ -39,6 +41,8 @@ def test_parse_value() -> None:
     assert parse_value(KeyRef("exclude"), "*.jar,!plugins/*.jar") == ("*.jar", "!plugins/*.jar")
     assert parse_value(KeyRef("pre"), ["a", "b"]) == "a\nb"
     assert parse_value(KeyRef("paths"), "/data/,/var/www") == ("/data", "/var/www")
+    assert parse_value(KeyRef("stdin.file-extension"), "sql") == "sql"
+    assert parse_value(KeyRef("stdin.file-extension"), ".tar.gz") == "tar.gz"
 
 
 @pytest.mark.parametrize(
@@ -48,8 +52,11 @@ def test_parse_value() -> None:
         (KeyRef("mode", "s3"), "both", "copy"),
         (KeyRef("on-error", "s3"), "ignore", "fail"),
         (KeyRef("paths"), "relative/path", "not absolute"),
-        (KeyRef("dump"), "oracle", "unknown dump preset"),
-        (KeyRef("dump"), "sqlite:relative.db", "unknown dump preset"),
+        (KeyRef("stdin.preset"), "oracle", "unknown stdin preset"),
+        (KeyRef("stdin.preset"), "sqlite:relative.db", "unknown stdin preset"),
+        (KeyRef("stdin.file-extension"), "my file", "invalid file extension"),
+        (KeyRef("stdin.file-extension"), "a/b", "invalid file extension"),
+        (KeyRef("stdin.file-extension"), "", "invalid file extension"),
         (KeyRef("ping"), "ftp://x", "http"),
         (KeyRef("name"), "bad name", "invalid name"),
     ],

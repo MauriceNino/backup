@@ -18,7 +18,7 @@ ENV = {
     "BACKUP_LOCATIONS": "local:\n  repository: /repos/local\n  password: pw\n",
     "BACKUP_JOBS": "defaults:\n  schedule: '@daily'\n",
 }
-DUMP_LABELS = {"backup.enable": "true", "backup.dump": "postgres"}
+DUMP_LABELS = {"backup.enable": "true", "backup.stdin.preset": "postgres"}
 
 
 def fake_docker(monkeypatch: pytest.MonkeyPatch, labels: list[Mapping[str, str]], error: str | None = None) -> None:
@@ -158,7 +158,13 @@ class TestSelectRuns:
         )
         targets = [
             Target("1", "one", {"backup.enable": "true", "backup.locations": "a,b"}, True, ()),
-            Target("2", "two", {"backup.enable": "true", "backup.locations": "a", "backup.dump": "postgres"}, True, ()),
+            Target(
+                "2",
+                "two",
+                {"backup.enable": "true", "backup.locations": "a", "backup.stdin.preset": "postgres"},
+                True,
+                (),
+            ),
         ]
         return build_jobs(config, targets, None, "x", lambda _: None)
 

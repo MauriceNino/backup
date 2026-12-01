@@ -1,9 +1,10 @@
-"""Database dumps: what to run in the container, and how a snapshot of a dump is made and restored.
+"""Stdin backups: what to run in the container, and how a snapshot of its output is made and restored.
 
-The dump command runs in the container of the database, as `docker exec`, and reads the credentials from the
-environment of that container, so the backup container never sees them. Its output is the backup: it is streamed into
-`restic backup --stdin-from-command`, so there are no temporary files, and the exit code of the dump decides whether
+The command runs in the container, as `docker exec`, and reads any credentials from the environment of that container,
+so the backup container never sees them. Its output is the backup: it is streamed into
+`restic backup --stdin-from-command`, so there are no temporary files, and the exit code of the command decides whether
 a snapshot is made at all. The command restic runs is `backup _exec`, our own helper that streams a `docker exec`.
+The presets (`mariadb`, `mysql`, `postgres`, `sqlite:<path>`) are ready-made commands for databases.
 """
 
 import posixpath
@@ -12,9 +13,13 @@ from dataclasses import dataclass
 
 from backup.errors import ConfigError
 from backup.restic import job_tag
-from backup.snapshots import dump_tag, source_tag
+from backup.snapshots import source_tag, stdin_tag
 
 SQL_PRESETS = ("mariadb", "mysql", "postgres")
+
+# The extension of the file in the snapshot, unless `backup.stdin.file-extension` says otherwise
+DEFAULT_EXTENSION = "bin"
+PRESET_EXTENSIONS = {"mariadb": "sql", "mysql": "sql", "postgres": "sql"}
 
 # Credentials from the environment of the container, as its image documents them. An empty password is tried too
 # (the official images allow that, and then the local socket needs none).
@@ -37,7 +42,7 @@ _RESTORE = {
 
 
 @dataclass(frozen=True)
-class DumpPlan:
+class StdinPlan:
     """What to run to make the dump, and how the snapshot of it is named and tagged."""
 
     kind: str
@@ -59,37 +64,44 @@ def exec_argv(container: str, shell_command: str, user: str | None = None) -> tu
     return (sys.executable, "-m", "backup", "_exec", *user_args, container, "--", "sh", "-c", shell_command)
 
 
-def plan_dump(
-    job: str, container: str | None, dump: str | None, command: str | None, sqlite_local: str | None
-) -> DumpPlan:
-    """`dump` is the preset (`mariadb`, `postgres`, `sqlite:<path>`), `command` the custom dump command. For sqlite,
-    `sqlite_local` is where the backup container sees the database."""
+def plan_stdin(
+    job: str,
+    container: str | None,
+    preset: str | None,
+    command: str | None,
+    sqlite_local: str | None,
+    extension: str | None = None,
+) -> StdinPlan:
+    """`preset` is `mariadb`, `postgres`, `sqlite:<path>` and so on, `command` the custom command. For sqlite,
+    `sqlite_local` is where the backup container sees the database. `extension` is the one the user set, if any."""
     tags = [job_tag(job)]
     if command is not None:
         if container is None:
-            raise ConfigError("a dump command runs in the container, which isn't there")
-        return DumpPlan("command", exec_argv(container, command), f"/{job}.sql", (*tags, dump_tag("command")))
-    assert dump is not None
-    kind = preset_of(dump)
+            raise ConfigError("a stdin command runs in the container, which isn't there")
+        filename = f"/{job}.{extension or DEFAULT_EXTENSION}"
+        return StdinPlan("command", exec_argv(container, command), filename, (*tags, stdin_tag("command")))
+    assert preset is not None
+    kind = preset_of(preset)
     if kind == "sqlite":
-        target = dump.split(":", 1)[1]
+        target = preset.split(":", 1)[1]
         if sqlite_local is None:
             raise ConfigError(f"{target} isn't mounted into the backup container")
         # Stored under its own name, so that restoring it puts it back where it was
         filename = f"/{posixpath.basename(target)}"
-        return DumpPlan(
+        return StdinPlan(
             "sqlite",
             (sys.executable, "-m", "backup", "_sqlite", sqlite_local),
             filename,
-            (*tags, dump_tag("sqlite"), source_tag(filename, target)),
+            (*tags, stdin_tag("sqlite"), source_tag(filename, target)),
         )
     if container is None:
-        raise ConfigError("a database dump runs in the container, which isn't there")
-    return DumpPlan(kind, exec_argv(container, _DUMP[kind]), f"/{job}.sql", (*tags, dump_tag(kind)))
+        raise ConfigError("a database preset runs in the container, which isn't there")
+    filename = f"/{job}.{extension or PRESET_EXTENSIONS[kind]}"
+    return StdinPlan(kind, exec_argv(container, _DUMP[kind]), filename, (*tags, stdin_tag(kind)))
 
 
 def restore_shell(kind: str, custom: str | None) -> str | None:
-    """The command that reads a dump on stdin, for the preset or `backup.dump.restore`. None if there is none."""
+    """The command that reads the backup on stdin, for the preset or `backup.stdin.restore`. None if there is none."""
     if kind in _RESTORE:
         return _RESTORE[kind]
     if kind == "command":

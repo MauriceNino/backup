@@ -77,7 +77,7 @@ services:
     labels:
       backup.enable: 'true'
       backup.locations: local,rest
-      backup.dump: postgres
+      backup.stdin.preset: postgres
 
   rest-server:
     image: restic/rest-server:latest

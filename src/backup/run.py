@@ -22,7 +22,6 @@ from backup.commands import CommandResult, ContainerExec, run_local
 from backup.config.model import GlobalConfig, Location
 from backup.config.resolve import JobLocation
 from backup.containers import ContainerControl, StopError, StopGroup, StoppedStore, start_containers, stop_containers
-from backup.dump import DumpPlan, plan_dump
 from backup.errors import ConfigError
 from backup.hooks import Hook, HookContext, Phase, Result, parse_hooks, run_phase
 from backup.jobs import Job
@@ -31,6 +30,7 @@ from backup.notify import Reporter, Summary, summarize_maintenance, summarize_ru
 from backup.restic import BackupOutcome, Repo, Repository, ResticError, job_tag, translate_excludes
 from backup.snapshots import source_tag
 from backup.state import PartState, StateStore
+from backup.stdin import StdinPlan, plan_stdin
 
 log = logging.getLogger("backup")
 
@@ -196,7 +196,7 @@ class JobRunner:
         self._stopped = StoppedStore(state.directory.parent)
         self._environ = dict(os.environ if environ is None else environ)
         self._repo_factory: RepoFactory = repo_factory or (lambda name, loc: Repository(name, loc, cancel))
-        # What the helper that dumps needs to reach Docker, like the socket proxy
+        # What the helper that runs the command needs to reach Docker, like the socket proxy
         self._docker_env = {k: v for k, v in self._environ.items() if k.startswith("DOCKER_")}
 
     def _repo(self, name: str) -> Repo:
@@ -448,22 +448,23 @@ class JobRunner:
         assert settings is not None
         assert job.mounts is not None
         name = job.name
-        dump: DumpPlan | None = None
+        stdin: StdinPlan | None = None
         paths = [source.local_path for source in job.mounts.sources]
         tags = [job_tag(name), *(source_tag(s.local_path, s.target_path) for s in job.mounts.sources)]
         excludes = translate_excludes(settings.exclude.value if settings.exclude else (), paths)
-        if settings.is_dump:
+        if settings.is_stdin:
             try:
-                dump = plan_dump(
+                stdin = plan_stdin(
                     name,
                     job.target.name if job.target else None,
-                    settings.dump.value if settings.dump else None,
-                    settings.dump_command.value if settings.dump_command else None,
+                    settings.stdin_preset.value if settings.stdin_preset else None,
+                    settings.stdin_command.value if settings.stdin_command else None,
                     paths[0] if paths else None,
+                    settings.stdin_extension.value if settings.stdin_extension else None,
                 )
-                if dump.kind != "sqlite" and not (job.target and job.target.running):
+                if stdin.kind != "sqlite" and not (job.target and job.target.running):
                     raise ConfigError(
-                        f"container {job.target.name if job.target else '?'} isn't running, it can't be dumped"
+                        f"container {job.target.name if job.target else '?'} isn't running, it can't be backed up"
                     )
             except ConfigError as error:
                 for location in plan.direct:
@@ -476,9 +477,9 @@ class JobRunner:
             try:
                 repo = self._repo(location.name)
                 repo.ensure()
-                if dump is not None:
-                    log.info("[%s] dumping (%s) to %s", name, dump.kind, location.name)
-                    saved = repo.backup_command(dump.argv, dump.filename, dump.tags, self._docker_env)
+                if stdin is not None:
+                    log.info("[%s] backing up from stdin (%s) to %s", name, stdin.kind, location.name)
+                    saved = repo.backup_command(stdin.argv, stdin.filename, stdin.tags, self._docker_env)
                 else:
                     saved = repo.backup_paths(paths, excludes, tags)
             except ResticError as error:

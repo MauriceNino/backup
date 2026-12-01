@@ -14,7 +14,6 @@ from backup.config.model import GlobalConfig
 from backup.containers import StopError, StopGroup, StoppedStore, start_containers, stop_containers
 from backup.discovery import Discovery, try_discover
 from backup.docker.client import ContainerActionError
-from backup.dump import restore_shell
 from backup.forget import ForgetEntry, ForgetError, plan_forget
 from backup.jobs import Job
 from backup.logs import BOLD, CYAN, DIM, GREEN, MAGENTA, RED, YELLOW, Style, detect_output_style
@@ -31,6 +30,7 @@ from backup.restore import (
     restore_to_directory,
 )
 from backup.snapshots import SnapshotError, SnapshotInfo, resolve_snapshot
+from backup.stdin import restore_shell
 
 DEFAULT_RESTORE_DIRECTORY = "/restore"
 
@@ -455,8 +455,8 @@ def cmd_restore(config: GlobalConfig, discovery: Discovery, args: RestoreArgumen
     name = pick_location(config, job, args.location)
     repo = _repository(config, name, cancel)
     snapshot = _choose(_snapshots_of(repo, args.job), args.snapshot, repo, args.job)
-    if snapshot.dump in SQL_KINDS and args.to is None:
-        return _restore_dump(config, discovery, args, snapshot, name, job)
+    if snapshot.stdin in STREAM_KINDS and args.to is None:
+        return _restore_stdin(config, discovery, args, snapshot, name, job)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
 
     def node_type(folder: str) -> str | None:
@@ -481,7 +481,7 @@ def cmd_restore(config: GlobalConfig, discovery: Discovery, args: RestoreArgumen
             directory=directory,
             current=current,
             keep=not args.no_keep,
-            database=snapshot.dump == "sqlite",
+            database=snapshot.stdin == "sqlite",
         )
     except (RestoreError, ResticError) as error:
         raise CommandFailedError(str(error)) from None
@@ -578,10 +578,10 @@ def _perform(
     return 0
 
 
-SQL_KINDS = ("mariadb", "mysql", "postgres", "command")
+STREAM_KINDS = ("mariadb", "mysql", "postgres", "command")
 
 
-def _restore_dump(
+def _restore_stdin(
     config: GlobalConfig,
     discovery: Discovery,
     args: "RestoreArguments",
@@ -589,33 +589,33 @@ def _restore_dump(
     location: str,
     job: Job | None,
 ) -> int:
-    """Feed a dump into the database it came from: the restore command runs in the container and reads the dump."""
-    kind = snapshot.dump or ""
+    """Feed a stdin backup back into the container it came from: the restore command runs there and reads it."""
+    kind = snapshot.stdin or ""
     if args.paths:
-        raise CommandFailedError("--path doesn't apply to a database dump, which is restored as a whole.")
+        raise CommandFailedError("--path doesn't apply to this backup, which is restored as a whole.")
     if args.in_place:
         raise CommandFailedError(
-            "A database dump is restored into the running database, so leave out --in-place. "
-            "--to DIR writes the dump file to a directory instead."
+            "This backup is restored by feeding it to the restore command of the running container, so leave out "
+            "--in-place. --to DIR writes the file to a directory instead."
         )
     if job is None or job.target is None:
         reason = discovery.error or f"there is no job {args.job} on this host"
         raise CommandFailedError(
-            f"Can't restore into the database: {reason}. --to DIR writes the dump file to a directory instead."
+            f"Can't restore into the container: {reason}. --to DIR writes the file to a directory instead."
         )
-    custom = job.settings.dump_restore.value if job.settings and job.settings.dump_restore else None
+    custom = job.settings.stdin_restore.value if job.settings and job.settings.stdin_restore else None
     command = restore_shell(kind, custom)
     if command is None:
         raise CommandFailedError(
-            "This dump was made by a custom command, and there is no backup.dump.restore to restore it with. "
-            "Set it on the container, or use --to DIR to get the dump file."
+            "This backup was made by a custom command, and there is no backup.stdin.restore to restore it with. "
+            "Set it on the container, or use --to DIR to get the file."
         )
     if not job.target.running:
-        raise CommandFailedError(f"{job.target.name} isn't running, so the dump can't be restored into it.")
+        raise CommandFailedError(f"{job.target.name} isn't running, so the backup can't be restored into it.")
     assert discovery.source is not None
     when = snapshot.time.astimezone().strftime("%Y-%m-%d %H:%M")
     _out(
-        _bold(f"Restoring the {kind} dump of snapshot {snapshot.short_id} of {args.job} ({when}) from {location}:")
+        _bold(f"Restoring the {kind} backup of snapshot {snapshot.short_id} of {args.job} ({when}) from {location}:")
         + "\n"
     )
     _out(f"  {snapshot.paths[0]}{_dim('  ->  ')}the restore command in {job.target.name}\n")
@@ -623,8 +623,8 @@ def _restore_dump(
         _say("info", "Dry run, nothing was changed.")
         return 0
     _confirm(
-        f"This feeds the dump into the running database of {job.target.name}. Databases and tables in the dump are "
-        "overwritten, anything else stays.",
+        f"This feeds the backup into the restore command of {job.target.name}, which is running. What the backup "
+        "contains is overwritten, anything else stays.",
         args.yes,
     )
     started = time.monotonic()
@@ -640,7 +640,7 @@ def _restore_dump(
         )
     if not result.ok:
         raise CommandFailedError(f"The restore failed: {result.describe(timedelta(0))}")
-    _say("ok", f"Restored the dump in {time.monotonic() - started:.0f}s.")
+    _say("ok", f"Restored the backup in {time.monotonic() - started:.0f}s.")
     return 0
 
 

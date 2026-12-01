@@ -644,7 +644,9 @@ class TestMaintenance:
 
 class TestDumps:
     def test_a_postgres_dump_is_the_snapshot(self, setup_for: SetupFactory, log: Log) -> None:
-        s = setup_for({"backup.locations": "local", "backup.dump": "postgres", "backup.post": "q", "backup.final": "f"})
+        s = setup_for(
+            {"backup.locations": "local", "backup.stdin.preset": "postgres", "backup.post": "q", "backup.final": "f"}
+        )
 
         outcome = s.run()
 
@@ -652,7 +654,7 @@ class TestDumps:
         assert log.events == ["ensure local", "dump local /shop-db.sql", "exec q", "forget local daily=3", "exec f"]
         argv, filename, tags, env = log.dumps["local"]
         assert filename == "/shop-db.sql"
-        assert tags == ["job:shop-db", "dump:postgres"]
+        assert tags == ["job:shop-db", "stdin:postgres"]
         assert argv[1:5] == ["-m", "backup", "_exec", "shop-db-1"]
         assert "pg_dumpall" in argv[-1]
         # the helper gets to Docker like we do, and nothing else of our environment
@@ -660,7 +662,7 @@ class TestDumps:
         assert "backup local" not in log.events
 
     def test_a_failing_dump_fails_the_run_and_post_still_runs(self, setup_for: SetupFactory, log: Log) -> None:
-        s = setup_for({"backup.locations": "local", "backup.dump": "mariadb", "backup.post": "q"})
+        s = setup_for({"backup.locations": "local", "backup.stdin.preset": "mariadb", "backup.post": "q"})
         log.failing = {"backup:local"}
 
         outcome = s.run()
@@ -669,29 +671,29 @@ class TestDumps:
         assert log.events == ["ensure local", "dump local /shop-db.sql", "exec q"]
 
     def test_the_container_has_to_be_running(self, setup_for: SetupFactory, log: Log) -> None:
-        s = setup_for({"backup.locations": "local", "backup.dump": "postgres"})
+        s = setup_for({"backup.locations": "local", "backup.stdin.preset": "postgres"})
         object.__setattr__(s.job.target, "running", False)
 
         outcome = s.run()
 
         assert outcome.result == "failure"
-        assert "isn't running, it can't be dumped" in (outcome.error or "")
+        assert "isn't running, it can't be backed up" in (outcome.error or "")
         assert log.events == []
 
     def test_a_custom_command(self, setup_for: SetupFactory, log: Log) -> None:
-        s = setup_for({"backup.locations": "local", "backup.dump.command": "pg_dump -U app shop"})
+        s = setup_for({"backup.locations": "local", "backup.stdin.command": "pg_dump -U app shop"})
 
         s.run()
 
         argv, filename, tags, _ = log.dumps["local"]
         assert argv[-1] == "pg_dump -U app shop"
-        assert tags == ["job:shop-db", "dump:command"]
-        assert filename == "/shop-db.sql"
+        assert tags == ["job:shop-db", "stdin:command"]
+        assert filename == "/shop-db.bin"
 
     def test_sqlite_is_read_from_the_mount_and_stored_under_its_own_name(
         self, setup_for: SetupFactory, log: Log
     ) -> None:
-        s = setup_for({"backup.locations": "local", "backup.dump": "sqlite:/var/www/uploads/app.db"})
+        s = setup_for({"backup.locations": "local", "backup.stdin.preset": "sqlite:/var/www/uploads/app.db"})
 
         outcome = s.run()
 
@@ -699,12 +701,12 @@ class TestDumps:
         argv, filename, tags, _ = log.dumps["local"]
         assert argv[1:] == ["-m", "backup", "_sqlite", "/sources/uploads/app.db"]
         assert filename == "/app.db"
-        assert tags == ["job:shop-db", "dump:sqlite", "src:/app.db=/var/www/uploads/app.db"]
+        assert tags == ["job:shop-db", "stdin:sqlite", "src:/app.db=/var/www/uploads/app.db"]
 
     def test_a_dump_goes_to_every_direct_location_and_is_copied_to_the_others(
         self, setup_for: SetupFactory, log: Log
     ) -> None:
-        s = setup_for({"backup.dump": "postgres"})
+        s = setup_for({"backup.stdin.preset": "postgres"})
 
         s.run()
 
@@ -739,7 +741,7 @@ class TestStopping:
     def test_the_stopped_containers_are_recorded_while_they_are_stopped(
         self, setup_for: SetupFactory, log: Log, tmp_path: Path
     ) -> None:
-        s = setup_for({**self.LABELS, "backup.dump": "sqlite:/var/www/uploads/app.db"})
+        s = setup_for({**self.LABELS, "backup.stdin.preset": "sqlite:/var/www/uploads/app.db"})
 
         s.run()
 

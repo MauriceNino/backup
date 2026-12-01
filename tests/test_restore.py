@@ -326,7 +326,7 @@ class TestDatabaseFile:
     SQLITE = SnapshotInfo(
         "d" * 64,
         SNAPSHOT.time,
-        ("job:vault", "dump:sqlite", source_tag("/db.sqlite3", "/data/db.sqlite3")),
+        ("job:vault", "stdin:sqlite", source_tag("/db.sqlite3", "/data/db.sqlite3")),
         ("/db.sqlite3",),
         1,
         "local",

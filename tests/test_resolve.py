@@ -158,9 +158,9 @@ class TestSettings:
 
         assert ok(config, {}).mount_paths is None
         assert ok(config, {"backup.paths": "/data,/var/www"}).mount_paths == ("/data", "/var/www")
-        assert ok(config, {"backup.dump": "postgres"}).mount_paths == ()
-        assert ok(config, {"backup.dump": "sqlite:/data/db.sqlite"}).mount_paths == ("/data/db.sqlite",)
-        assert ok(config, {"backup.dump.command": "pg_dump x"}).mount_paths == ()
+        assert ok(config, {"backup.stdin.preset": "postgres"}).mount_paths == ()
+        assert ok(config, {"backup.stdin.preset": "sqlite:/data/db.sqlite"}).mount_paths == ("/data/db.sqlite",)
+        assert ok(config, {"backup.stdin.command": "pg_dump x"}).mount_paths == ()
 
     def test_single_location_is_implied(self, make_config: ConfigFactory) -> None:
         config = make_config(
@@ -213,18 +213,36 @@ class TestProblems:
     def test_dump_conflicts(self, make_config: ConfigFactory) -> None:
         config = make_config()
 
-        _, problems = resolve(config, {"backup.dump": "postgres", "backup.dump.command": "x"})
+        _, problems = resolve(config, {"backup.stdin.preset": "postgres", "backup.stdin.command": "x"})
         assert "can't be combined" in problems
 
-        _, problems = resolve(config, {"backup.dump": "postgres", "backup.paths": "/data"})
-        assert "a dump replaces the file backup" in problems
+        _, problems = resolve(config, {"backup.stdin.preset": "postgres", "backup.paths": "/data"})
+        assert "a stdin backup replaces the file backup" in problems
 
-        _, problems = resolve(config, {"backup.dump.restore": "psql"})
-        assert "only makes sense together with backup.dump" in problems
+        _, problems = resolve(config, {"backup.stdin.restore": "psql"})
+        assert "only makes sense together with backup.stdin.preset" in problems
+
+        _, problems = resolve(config, {"backup.stdin.file-extension": "sql"})
+        assert "only makes sense together with backup.stdin.preset" in problems
+
+        _, problems = resolve(
+            config, {"backup.stdin.preset": "sqlite:/data/db.sqlite", "backup.stdin.file-extension": "db"}
+        )
+        assert "keeps the name of the database file" in problems
+
+    def test_the_file_extension_is_kept(self, make_config: ConfigFactory) -> None:
+        settings, problems = resolve(
+            make_config(), {"backup.stdin.command": "mongodump --archive", "backup.stdin.file-extension": ".archive"}
+        )
+
+        assert not problems
+        assert settings is not None
+        assert settings.stdin_extension is not None
+        assert settings.stdin_extension.value == "archive"
 
     def test_dump_ignores_a_default_exclude(self, make_config: ConfigFactory) -> None:
         settings, problems = resolve(
-            make_config(env={"BACKUP_JOBS": "defaults:\n  exclude: '*.tmp'\n"}), {"backup.dump": "postgres"}
+            make_config(env={"BACKUP_JOBS": "defaults:\n  exclude: '*.tmp'\n"}), {"backup.stdin.preset": "postgres"}
         )
 
         assert settings is not None, problems
@@ -274,11 +292,11 @@ locations:
 
 class TestStopAndDump:
     def test_a_dump_needs_the_container_running(self, make_config: ConfigFactory) -> None:
-        for dump in ({"backup.dump": "postgres"}, {"backup.dump.command": "x"}):
+        for dump in ({"backup.stdin.preset": "postgres"}, {"backup.stdin.command": "x"}):
             _, problems = resolve(make_config(), {**dump, "backup.stop": "true"})
-            assert "a dump is made by running a command in the container" in problems
+            assert "a stdin backup is made by running a command in the container" in problems
 
     def test_sqlite_reads_files_so_stopping_is_fine(self, make_config: ConfigFactory) -> None:
-        settings, problems = resolve(make_config(), {"backup.dump": "sqlite:/data/a.db", "backup.stop": "true"})
+        settings, problems = resolve(make_config(), {"backup.stdin.preset": "sqlite:/data/a.db", "backup.stop": "true"})
 
         assert settings is not None, problems

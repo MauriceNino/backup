@@ -30,8 +30,8 @@ No, only volumes and bind mounts. Put the data you care about on a volume.
 ## Can one container have a database dump and its files backed up?
 
 Not with one job: a dump replaces the file backup of its container. For an app with a database and uploads (Vaultwarden
-attachments, for example), run the database as its own container with `backup.dump`, or use `backup.stop` and back up
-the files while the app is stopped. See the [`vaultwarden` example](examples).
+attachments, for example), run the database as its own container with `backup.stdin.preset`, or use `backup.stop` and
+back up the files while the app is stopped. See the [`vaultwarden` example](examples).
 
 ## How does this compare to other tools?
 

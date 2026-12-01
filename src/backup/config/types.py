@@ -187,7 +187,7 @@ def parse_location_name(raw: str) -> str:
     return raw
 
 
-def parse_dump_preset(raw: object) -> str:
+def parse_stdin_preset(raw: object) -> str:
     if not isinstance(raw, str):
         raise ValueError("expected mariadb, mysql, postgres or sqlite:<path>")
     value = raw.strip()
@@ -195,7 +195,18 @@ def parse_dump_preset(raw: object) -> str:
         return value
     if value.startswith("sqlite:") and value[len("sqlite:") :].startswith("/"):
         return value
-    raise ValueError(f"unknown dump preset {value!r}, expected mariadb, mysql, postgres or sqlite:<absolute path>")
+    raise ValueError(f"unknown stdin preset {value!r}, expected mariadb, mysql, postgres or sqlite:<absolute path>")
+
+
+_EXTENSION_PATTERN = re.compile(r"[A-Za-z0-9]+(\.[A-Za-z0-9]+)*")
+
+
+def parse_file_extension(raw: object) -> str:
+    """`sql`, `.sql` and `tar.gz` are fine, the leading dot is dropped."""
+    value = raw.strip().removeprefix(".") if isinstance(raw, str) else ""
+    if not _EXTENSION_PATTERN.fullmatch(value):
+        raise ValueError(f"invalid file extension {raw!r}, use letters and digits, like sql or tar.gz")
+    return value
 
 
 def parse_url(raw: object) -> str:
@@ -222,5 +233,6 @@ ListType = Annotated[tuple[str, ...], BeforeValidator(split_list)]
 PathListType = Annotated[tuple[str, ...], PlainValidator(parse_abs_paths)]
 TextType = Annotated[str, BeforeValidator(to_text)]
 NameType = Annotated[str, PlainValidator(parse_name)]
-DumpPresetType = Annotated[str, PlainValidator(parse_dump_preset)]
+StdinPresetType = Annotated[str, PlainValidator(parse_stdin_preset)]
+FileExtensionType = Annotated[str, PlainValidator(parse_file_extension)]
 UrlType = Annotated[str, PlainValidator(parse_url)]

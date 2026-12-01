@@ -77,8 +77,8 @@ and `password_file` can't be combined. The same variable can't be in `env` and i
 
 The reserved key `defaults` of `BACKUP_JOBS` sets the keys that all jobs inherit, the jobs of containers with labels as
 well as the entries of `BACKUP_JOBS`: `schedule`, `locations`, `retention`, `exclude`, `stop`, `stop.with`, `pre`,
-`post`, `final` and `ping`. Keys that only make sense on a job (`name`, `paths`, `dump`, ...) and the per-location keys
-(`retention.s3`) can't be job defaults. Set a location's own values on the location instead.
+`post`, `final` and `ping`. Keys that only make sense on a job (`name`, `paths`, `stdin.preset`, ...) and the
+per-location keys (`retention.s3`) can't be job defaults. Set a location's own values on the location instead.
 
 ```yaml
 BACKUP_JOBS: |

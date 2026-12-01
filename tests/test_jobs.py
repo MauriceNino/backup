@@ -83,7 +83,9 @@ def test_unmatched_mount_is_a_problem_with_the_line_to_add(make_config: ConfigFa
 def test_dump_needs_no_mounts(make_config: ConfigFactory) -> None:
     other = Mount("volume", "/var/lib/db", "", "db", False)
 
-    [job] = jobs(make_config(), [target("a", {"backup.enable": "true", "backup.dump": "postgres"}, (other,))], own=None)
+    [job] = jobs(
+        make_config(), [target("a", {"backup.enable": "true", "backup.stdin.preset": "postgres"}, (other,))], own=None
+    )
 
     assert job.ok, job.problems
 

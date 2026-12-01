@@ -11,7 +11,7 @@ services:
       - mariadb:/var/lib/mysql
     labels:
       backup.enable: 'true'
-      backup.dump: mariadb
+      backup.stdin.preset: mariadb
       backup.schedule: '@hourly'
       backup.schedule.s3: '0 3 * * *'
       backup.retention.local: hourly=24,daily=7

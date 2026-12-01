@@ -52,25 +52,27 @@ class JobSettings:
     exclude: Value[tuple[str, ...]] | None
     stop: Value[bool]
     stop_with: Value[tuple[str, ...]] | None
-    dump: Value[str] | None
-    dump_command: Value[str] | None
-    dump_restore: Value[str] | None
+    stdin_preset: Value[str] | None
+    stdin_command: Value[str] | None
+    stdin_restore: Value[str] | None
+    stdin_extension: Value[str] | None
     pre: Value[str] | None
     post: Value[str] | None
     final: Value[str] | None
     ping: Value[str] | None
 
     @property
-    def is_dump(self) -> bool:
-        return self.dump is not None or self.dump_command is not None
+    def is_stdin(self) -> bool:
+        return self.stdin_preset is not None or self.stdin_command is not None
 
     @property
     def mount_paths(self) -> tuple[str, ...] | None:
         """The container paths that need a matching mount. None means every mount of the container."""
-        if self.dump_command is not None:
+        if self.stdin_command is not None:
             return ()
-        if self.dump is not None:
-            return (self.dump.value.removeprefix("sqlite:"),) if self.dump.value.startswith("sqlite:") else ()
+        if self.stdin_preset is not None:
+            preset = self.stdin_preset.value
+            return (preset.removeprefix("sqlite:"),) if preset.startswith("sqlite:") else ()
         return self.paths.value if self.paths else None
 
 
@@ -173,21 +175,28 @@ def resolve_job(config: GlobalConfig, job: Layer, default_name: Value[str], prob
 
     stop = inherited("stop") or Value(False, BUILT_IN)
     stop_with = inherited("stop.with")
-    dump, dump_command, dump_restore = job.get("dump"), job.get("dump.command"), job.get("dump.restore")
+    preset, command = job.get("stdin.preset"), job.get("stdin.command")
+    restore, extension = job.get("stdin.restore"), job.get("stdin.file-extension")
     paths, exclude = job.get("paths"), inherited("exclude")
 
-    if dump and dump_command:
-        problems.append(f"{dump.source} and {dump_command.source} can't be combined, use one of them")
-    if (dump or dump_command) and (paths or job.get("exclude")):
+    if preset and command:
+        problems.append(f"{preset.source} and {command.source} can't be combined, use one of them")
+    if (preset or command) and (paths or job.get("exclude")):
         other = paths or job.get("exclude")
         assert other is not None
-        problems.append(f"{other.source}: a dump replaces the file backup, remove it or the dump")
-    if dump_restore and not (dump or dump_command):
-        problems.append(f"{dump_restore.source}: only makes sense together with backup.dump or backup.dump.command")
-    if stop.value and (dump_command or (dump and not dump.value.startswith("sqlite:"))):
+        problems.append(f"{other.source}: a stdin backup replaces the file backup, remove it or the stdin backup")
+    if restore and not (preset or command):
+        problems.append(f"{restore.source}: only makes sense together with backup.stdin.preset or backup.stdin.command")
+    if extension and not (preset or command):
         problems.append(
-            f"{stop.source}: a dump is made by running a command in the container, which has to be running. "
-            "Remove backup.stop (the dump is consistent without it), or back up the files instead"
+            f"{extension.source}: only makes sense together with backup.stdin.preset or backup.stdin.command"
+        )
+    if extension and preset and preset.value.startswith("sqlite:"):
+        problems.append(f"{extension.source}: the sqlite preset keeps the name of the database file, remove it")
+    if stop.value and (command or (preset and not preset.value.startswith("sqlite:"))):
+        problems.append(
+            f"{stop.source}: a stdin backup is made by running a command in the container, which has to be running. "
+            "Remove backup.stop (the backup is consistent without it), or back up the files instead"
         )
     if stop_with and job.get("stop.with") and not stop.value:
         problems.append(f"{stop_with.source}: only used together with backup.stop=true")
@@ -214,9 +223,10 @@ def resolve_job(config: GlobalConfig, job: Layer, default_name: Value[str], prob
         exclude=exclude,
         stop=stop,
         stop_with=stop_with,
-        dump=dump,
-        dump_command=dump_command,
-        dump_restore=dump_restore,
+        stdin_preset=preset,
+        stdin_command=command,
+        stdin_restore=restore,
+        stdin_extension=extension,
         pre=inherited("pre"),
         post=inherited("post"),
         final=inherited("final"),

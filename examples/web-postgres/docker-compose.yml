@@ -12,7 +12,7 @@ services:
       - db:/var/lib/postgresql/data
     labels:
       backup.enable: 'true'
-      backup.dump: postgres
+      backup.stdin.preset: postgres
       backup.schedule: '@hourly'
       backup.schedule.s3: '0 3 * * *'
       backup.retention.local: hourly=24,daily=7

@@ -22,7 +22,7 @@ const composeSnippet = `services:
       POSTGRES_PASSWORD: change-me
     labels:
       backup.enable: 'true'
-      backup.dump: postgres
+      backup.stdin.preset: postgres
       backup.schedule: '@hourly'
 
   app:
@@ -81,7 +81,7 @@ const features: { icon: ReactNode; title: string; text: string; href: string }[]
     icon: <Database className="h-5 w-5" />,
     title: 'Consistent databases',
     text: 'PostgreSQL, MariaDB, MySQL and SQLite are dumped, not copied while they write. Restoring feeds the dump back in.',
-    href: '/docs/dumps',
+    href: '/docs/stdin',
   },
   {
     icon: <Clock className="h-5 w-5" />,
@@ -122,7 +122,7 @@ const steps = [
   },
   {
     title: 'Label what to back up',
-    text: 'Set backup.enable on a container, and backup.dump for databases. Everything else comes from the job defaults.',
+    text: 'Set backup.enable on a container, and backup.stdin.preset for databases. Everything else comes from the job defaults.',
   },
   {
     title: 'Sleep well',
