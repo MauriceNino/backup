@@ -50,17 +50,17 @@ def previous_tag(tag: str) -> str:
 
 def github_logins(repository: str | None, previous: str, tag: str) -> dict[str, str]:
     """GitHub usernames of the commit authors by short SHA, empty without `gh` or a GitHub repository."""
-    if not (repository and previous):
+    if not repository:
         return {}
+    if previous:
+        endpoint = f"repos/{repository}/compare/{previous}...{tag}?per_page=100"
+        jq = '.commits[] | [.sha, (.author.login // "")] | @tsv'
+    else:
+        # The first release has nothing to compare with: list all the commits up to the tag
+        endpoint = f"repos/{repository}/commits?sha={tag}&per_page=100"
+        jq = '.[] | [.sha, (.author.login // "")] | @tsv'
     result = subprocess.run(  # noqa: S603
-        [  # noqa: S607
-            "gh",
-            "api",
-            "--paginate",
-            f"repos/{repository}/compare/{previous}...{tag}?per_page=100",
-            "--jq",
-            '.commits[] | [.sha, (.author.login // "")] | @tsv',
-        ],
+        ["gh", "api", "--paginate", endpoint, "--jq", jq],  # noqa: S607
         capture_output=True,
         text=True,
         check=False,
@@ -70,6 +70,12 @@ def github_logins(repository: str | None, previous: str, tag: str) -> dict[str, 
         return {}
     logins = (line.split("\t") for line in result.stdout.splitlines() if "\t" in line)
     return {sha: login for sha, login in logins if login}
+
+
+def escape(text: str) -> str:
+    """Escape `<` outside code spans, so placeholders like <job> aren't dropped as HTML tags."""
+    parts = re.split(r"(`[^`]*`)", text)
+    return "".join(p if p.startswith("`") else p.replace("<", "\\<") for p in parts)
 
 
 def main() -> None:
@@ -99,12 +105,15 @@ def main() -> None:
         ctype, bang, description = match.groups()
         # A GitHub username becomes a mention, an author without a linked account keeps their Git name
         by = f"@{logins[sha]}" if sha in logins else author
-        line = f"{description[:1].upper()}{description[1:]} _by {by}_ ({sha[:7]})"
+        commit_ref = f"[{sha[:7]}](https://github.com/{repository}/commit/{sha})" if repository else sha[:7]
+        line = f"{escape(description[:1].upper() + description[1:])} _by {by}_ ({commit_ref})"
         footer = BREAKING_FOOTER.search(body)
         if bang or footer:
-            # What users have to do goes under the entry, indented to stay part of the list item
+            # What users have to do goes under the entry, indented to stay part of the list item. The footer is
+            # wrapped for the commit message, so each paragraph is joined into one line.
             details = footer.group(1).strip() if footer else ""
-            grouped[BREAKING].append(line + "".join(f"\n  {text}" for text in details.splitlines()))
+            paragraphs = [" ".join(p.split()) for p in re.split(r"\n\s*\n", details) if p.strip()]
+            grouped[BREAKING].append(line + "".join(f"\n\n  {escape(text)}" for text in paragraphs))
             continue
         for title, types in CATEGORIES.items():
             if ctype in types:
