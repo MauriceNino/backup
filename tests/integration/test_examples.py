@@ -22,7 +22,9 @@ def prepare(example: Path, target: Path) -> str:
     """Copy the example, and return the name of its Compose project."""
     text = (example / "docker-compose.yml").read_text()
     text = re.sub(r"^    build: \.\./\.\.$", f"    image: {IMAGE}", text, flags=re.MULTILINE)
-    text = re.sub(r"^    entrypoint: .*\n", "", text, flags=re.MULTILINE)
+    text = re.sub(r"^    entrypoint:.*\n(?:      .*\n)*", "", text, flags=re.MULTILINE)
+    # An app that already sleeps would get a second command
+    text = re.sub(r"^    command: sleep infinity\n", "", text, flags=re.MULTILINE)
     # Apps become a sleeping container, so the labels and mounts are the real ones
     text = re.sub(
         r"^(    image: )(?!" + "|".join(re.escape(k) for k in KEEP) + r"|" + re.escape(IMAGE) + r")(\S+)$",

@@ -448,11 +448,14 @@ class Repository:
 
     def node_type(self, snapshot: str, path: str) -> str | None:
         """`dir`, `file`, ... for a path in a snapshot, None if it isn't there."""
+        # Reads all of the (non-recursive, so short) output instead of stopping at the match: interrupting restic
+        # while it works can leave its lock behind, which then blocks the next command that needs an exclusive one
+        found: str | None = None
         for line in _stream(["ls", snapshot, "--json", "--", path], self._env):
             for message in _messages([line]):
-                if message.get("struct_type") == "node" and message.get("path") == path:
-                    return str(message.get("type"))
-        return None
+                if found is None and message.get("struct_type") == "node" and message.get("path") == path:
+                    found = str(message.get("type"))
+        return found
 
     def ls(self, snapshot: str, subfolder: str, path: str = "/") -> Iterator[dict[str, Any]]:
         """Everything below `path` in a folder of a snapshot, as restic's nodes (paths relative to the folder)."""
