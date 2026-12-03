@@ -7,7 +7,7 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
@@ -29,12 +29,29 @@ from backup.notify import Reporter, make_reporter, send_test_notifications
 from backup.render import mask_url, render_banner, render_config, render_jobs, render_locations
 from backup.run import JobRunner, RunOutcome
 from backup.scheduler import Scheduler, Task
-from backup.state import StateStore
+from backup.state import StateStore, lock_scheduler
 
 log = logging.getLogger("backup")
 
 
-def build_parser() -> argparse.ArgumentParser:
+# Set in the image: the container already runs `backup serve`, so it isn't offered to people in there
+IN_CONTAINER_VARIABLE = "BACKUP_IN_CONTAINER"
+
+
+def _hide_commands(commands: "argparse._SubParsersAction[argparse.ArgumentParser]", hidden: set[str]) -> None:  # pyright: ignore[reportPrivateUsage]
+    """Keep commands working but out of `--help` and out of the list of choices of an error. `help=SUPPRESS` alone
+    isn't enough, argparse lists the command as `==SUPPRESS==` anyway."""
+
+    class Visible(dict[str, argparse.ArgumentParser]):
+        def __iter__(self) -> Iterator[str]:
+            return (name for name in super().__iter__() if name not in hidden)
+
+    commands._choices_actions = [action for action in commands._choices_actions if action.dest not in hidden]  # pyright: ignore[reportPrivateUsage]
+    commands.choices = Visible(commands._name_parser_map)  # pyright: ignore[reportPrivateUsage]
+
+
+def build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentParser:
+    env = os.environ if env is None else env
     parser = argparse.ArgumentParser(prog="backup", description="Label-driven backup container for Docker hosts.")
     parser.add_argument("--version", action="version", version=f"backup {get_version()}")
     commands = parser.add_subparsers(dest="command", metavar="COMMAND")
@@ -57,6 +74,10 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("healthcheck", help="exit 1 if a job failed or is overdue")
     add_parsers(commands)
     cli_helpers.add_parsers(commands)
+    hidden = {name for name in commands.choices if name.startswith("_")}
+    if env.get(IN_CONTAINER_VARIABLE):
+        hidden.add("serve")
+    _hide_commands(commands, hidden)
     return parser
 
 
@@ -161,6 +182,12 @@ def cmd_serve(env: Mapping[str, str]) -> int:
     if config is None:
         return 1
     style = setup_logging()
+    scheduler_lock = lock_scheduler(config.state_dir.value)
+    if scheduler_lock is None:
+        log.error(
+            "Another `backup serve` already runs with the state directory %s, so this one stops", config.state_dir.value
+        )
+        return 1
     _err(render_banner(get_version(), config, datetime.now().astimezone(), style))
     for warning in config.warnings:
         log.warning(warning)
@@ -416,9 +443,9 @@ def cmd_data(command: str, args: argparse.Namespace, env: Mapping[str, str]) -> 
 
 
 def main(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
     env = os.environ if env is None else env
+    parser = build_parser(env)
+    args = parser.parse_args(argv)
     match args.command:
         case "config":
             return cmd_config(env)

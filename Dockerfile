@@ -62,7 +62,8 @@ LABEL org.opencontainers.image.title="backup" \
 
 ENV PYTHONUNBUFFERED=1 \
     PATH="/opt/venv/bin:$PATH" \
-    RESTIC_CACHE_DIR=/cache
+    RESTIC_CACHE_DIR=/cache \
+    BACKUP_IN_CONTAINER=1
 
 # ca-certificates for HTTPS remotes, openssh-client for SFTP repositories, curl for hooks that run in this container
 RUN apk add --no-cache ca-certificates curl openssh-client tzdata

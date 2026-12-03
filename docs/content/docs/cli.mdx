@@ -144,4 +144,5 @@ The health check of the image. Prints `healthy`, or what's wrong. See [Health ch
 cli serve
 ```
 
-Runs the jobs on their schedules. This is what the container runs by default.
+Runs the jobs on their schedules. This is what the container runs by default, so inside the container the command is
+left out of `--help`, and a second one is refused while the first one runs.

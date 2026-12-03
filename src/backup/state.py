@@ -1,9 +1,11 @@
 """What the backup container remembers between runs: one small JSON file per job in the state directory.
 
-Files are replaced atomically and there are no lock files, so a crashed run never blocks later ones. Every process (the
-scheduler and `backup run`) writes only the files of the jobs it touches.
+Files are replaced atomically, so a crashed run never blocks later ones. Every process (the scheduler and `backup run`)
+writes only the files of the jobs it touches. The one lock is the one that keeps a second scheduler out: the system
+releases it when its process ends, however it ended.
 """
 
+import fcntl
 import json
 import logging
 import os
@@ -11,7 +13,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import IO, Any, cast
 
 log = logging.getLogger("backup")
 
@@ -163,3 +165,22 @@ class StateStore:
                 part.since = part.since or now.isoformat()
                 part.interval = interval
             self.put_maintenance(location, parts)
+
+
+def lock_scheduler(directory: str | Path) -> IO[str] | None:
+    """Claim the state directory for this scheduler: the open file while it is ours (keep it open as long as the
+    scheduler runs), None when another `backup serve` holds it. A directory that can't be written to is no reason to
+    refuse, so then the claim is skipped."""
+    path = Path(directory) / "serve.lock"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = path.open("a+", encoding="utf-8")
+    except OSError as error:
+        log.warning("Can't check for another scheduler, %s isn't writable: %s", path.parent, error.strerror)
+        return open(os.devnull, encoding="utf-8")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    return handle

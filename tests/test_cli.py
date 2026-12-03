@@ -5,13 +5,13 @@ from pathlib import Path
 import pytest
 
 from backup import cli, get_version
-from backup.cli import main, select_runs
+from backup.cli import build_parser, main, select_runs
 from backup.config.loader import load_global_config
 from backup.config.model import GlobalConfig
 from backup.config.types import Schedule
 from backup.jobs import Job, build_jobs
 from backup.render import next_run_text
-from backup.state import JobState, PartState, StateStore
+from backup.state import JobState, PartState, StateStore, lock_scheduler
 from backup.targets import Target
 
 ENV = {
@@ -239,6 +239,36 @@ def test_locations(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixtur
     assert "/repos/local" in out
     assert "FAILED 2026-11-30" in out
     assert "c0" in out
+
+
+def test_hidden_commands_stay_out_of_the_help(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        main(["--help"], ENV)
+    out = capsys.readouterr().out
+    assert "_apply_restore" not in out
+    assert "SUPPRESS" not in out
+    assert "serve" in out
+
+    with pytest.raises(SystemExit):
+        main(["--help"], {**ENV, "BACKUP_IN_CONTAINER": "1"})
+    assert "serve" not in capsys.readouterr().out
+
+    with pytest.raises(SystemExit):
+        main(["nope"], ENV)
+    assert "_exec" not in capsys.readouterr().err
+
+    assert build_parser({"BACKUP_IN_CONTAINER": "1"}).parse_args(["serve"]).command == "serve"
+
+
+def test_a_second_serve_is_refused(tmp_path: Path) -> None:
+    first = lock_scheduler(tmp_path)
+    assert first is not None
+    assert lock_scheduler(tmp_path) is None
+
+    first.close()
+    second = lock_scheduler(tmp_path)
+    assert second is not None
+    second.close()
 
 
 def test_check_notify_tests_every_url(
