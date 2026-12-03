@@ -188,3 +188,12 @@ class TestSelectRuns:
         assert select_runs(jobs, [], True, "b") == ([jobs[0]], [])
         assert select_runs(jobs, ["one", "two"], False, "b") == ([jobs[0]], ["two doesn't back up to b"])
         assert select_runs(jobs, ["two"], False, "a") == ([jobs[1]], [])
+
+
+def test_run_result_shows_a_small_backup_in_its_own_unit() -> None:
+    now = datetime(2026, 1, 1)
+    small = cli.RunOutcome("shop", "success", now, now, data_added=2048)
+    none = cli.RunOutcome("shop", "success", now, now)
+
+    assert cli._describe(small) == "shop: success, 2.0 KiB added"  # pyright: ignore[reportPrivateUsage]
+    assert "added" not in cli._describe(none)  # pyright: ignore[reportPrivateUsage]

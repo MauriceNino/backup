@@ -21,6 +21,7 @@ from backup.containers import StoppedStore, recover
 from backup.discovery import discover_jobs
 from backup.docker.client import DockerSource, DockerUnavailableError
 from backup.errors import ConfigProblems
+from backup.formatting import human_size
 from backup.healthcheck import problems as health_problems
 from backup.jobs import Job
 from backup.logs import BOLD, DIM, KIND_CODES, Style, detect_output_style, setup_logging
@@ -110,7 +111,7 @@ def cmd_jobs(env: Mapping[str, str]) -> int:
 def _describe(outcome: RunOutcome, style: Style | None = None) -> str:
     style = style or Style()
     snapshot = f", snapshot {outcome.snapshot_id[:8]}" if outcome.snapshot_id else ""
-    added = f", {outcome.data_added / 1024 / 1024:.1f} MiB added" if outcome.data_added is not None else ""
+    added = f", {human_size(outcome.data_added)} added" if outcome.data_added is not None else ""
     error = f": {outcome.error}" if outcome.error else ""
     if not style.color:
         return f"{outcome.job}: {outcome.result}{snapshot}{added}{error}"

@@ -16,6 +16,7 @@ from backup.containers import StopError, StopGroup, StoppedStore, start_containe
 from backup.discovery import Discovery, try_discover
 from backup.docker.client import ContainerActionError
 from backup.forget import ForgetEntry, ForgetError, plan_forget
+from backup.formatting import human_size
 from backup.jobs import Job
 from backup.logs import BOLD, CYAN, DIM, GREEN, MAGENTA, RED, YELLOW, Style, detect_output_style
 from backup.restic import Repository, ResticError, restic_env, run_raw, stream_file
@@ -66,17 +67,6 @@ def _bold(text: str) -> str:
 
 def _dim(text: str) -> str:
     return _style().paint(text, DIM)
-
-
-def human_size(size: int | None) -> str:
-    if size is None:
-        return "-"
-    value = float(size)
-    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
-        if value < 1024 or unit == "TiB":
-            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
-        value /= 1024
-    return f"{size} B"
 
 
 def _when(moment: datetime) -> str:

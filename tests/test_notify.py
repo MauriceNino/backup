@@ -13,8 +13,6 @@ from backup.notify import (
     Reporter,
     Summary,
     build_ping_url,
-    duration_text,
-    human_size,
     make_reporter,
     should_notify,
     summarize_maintenance,
@@ -53,11 +51,6 @@ def server() -> Iterator[Server]:
     instance = Server()
     yield instance
     instance.httpd.shutdown()
-
-
-def test_formatting() -> None:
-    assert [human_size(n) for n in (0, 1536, 5 * 1024**2)] == ["0 B", "1.5 KiB", "5.0 MiB"]
-    assert [duration_text(s) for s in (4, 60, 600, 7200)] == ["4s", "60s", "10m", "2.0h"]
 
 
 def test_should_notify() -> None:

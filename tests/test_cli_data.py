@@ -13,7 +13,6 @@ from backup.cli_data import (
     RestoreArguments,
     _rerun_command,  # pyright: ignore[reportPrivateUsage]
     default_locations,
-    human_size,
     job_locations,
     pick_location,
     run_data_command,
@@ -31,17 +30,6 @@ LOCATION_A = "a:\n  repository: /a\n  password: x\n"
 LOCATION_B = "b:\n  repository: /b\n  password: x\n"
 JOB_DEFAULTS = "defaults:\n  schedule: '@daily'\n"
 ENV = {"BACKUP_LOCATIONS": LOCATION_A + LOCATION_B, "BACKUP_JOBS": JOB_DEFAULTS}
-
-
-def test_human_size() -> None:
-    assert [human_size(n) for n in (None, 0, 999, 2048, 5 * 1024**2, 3 * 1024**4)] == [
-        "-",
-        "0 B",
-        "999 B",
-        "2.0 KiB",
-        "5.0 MiB",
-        "3.0 TiB",
-    ]
 
 
 class TestLocations:
