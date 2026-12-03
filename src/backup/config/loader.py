@@ -17,6 +17,8 @@ from backup.errors import ConfigError, ConfigProblems
 DEFAULT_CONFIG_FILE = "/config/backup.yml"
 DEFAULT_STATE_DIR = "/state"
 ENV_PREFIX = "BACKUP_"
+# Set by the image itself, not a setting: it is not read as configuration.
+IN_CONTAINER_VARIABLE = "BACKUP_IN_CONTAINER"
 
 LOCATIONS_VARIABLE = ENV_PREFIX + "LOCATIONS"
 JOBS_VARIABLE = ENV_PREFIX + "JOBS"
@@ -474,7 +476,7 @@ def load_global_config(env: Mapping[str, str]) -> GlobalConfig:
         problems.append(f"{overdue_factor.source}: overdue_factor has to be at least 1")
 
     warnings: list[str] = []
-    known = {ENV_PREFIX + name for name in _PLAIN_ENV} | set(_BLOCK_VARIABLES)
+    known = {ENV_PREFIX + name for name in _PLAIN_ENV} | set(_BLOCK_VARIABLES) | {IN_CONTAINER_VARIABLE}
     for var in sorted(env):
         if var.startswith(ENV_PREFIX) and var not in known and _retired(var) is None:
             warnings.append(f"{var}: unknown environment variable, ignored")

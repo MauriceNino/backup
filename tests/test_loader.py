@@ -355,6 +355,11 @@ class TestRemovedVariables:
 
         assert config.warnings == ["BACKUP_SCHEDUL: unknown environment variable, ignored"]
 
+    def test_the_variable_the_image_sets_is_not_a_warning(self) -> None:
+        config = load_global_config({**_one_location(), "BACKUP_IN_CONTAINER": "1"})
+
+        assert config.warnings == []
+
 
 class TestPlainSettings:
     NAMES: ClassVar[dict[str, tuple[str, str, object]]] = {

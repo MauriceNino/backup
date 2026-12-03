@@ -15,7 +15,7 @@ from backup import cli_helpers, get_version
 from backup.api import ApiServer
 from backup.cli_data import add_parsers, run_data_command
 from backup.commands import CommandResult
-from backup.config.loader import load_global_config
+from backup.config.loader import IN_CONTAINER_VARIABLE, load_global_config
 from backup.config.model import GlobalConfig
 from backup.containers import StoppedStore, recover
 from backup.discovery import discover_jobs
@@ -38,7 +38,6 @@ log = logging.getLogger("backup")
 
 
 # Set in the image: the container already runs `backup serve`, so it isn't offered to people in there
-IN_CONTAINER_VARIABLE = "BACKUP_IN_CONTAINER"
 
 
 def _hide_commands(commands: "argparse._SubParsersAction[argparse.ArgumentParser]", hidden: set[str]) -> None:  # pyright: ignore[reportPrivateUsage]
