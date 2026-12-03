@@ -11,6 +11,7 @@ from backup.config.model import GlobalConfig
 from backup.config.types import Schedule
 from backup.jobs import Job, build_jobs
 from backup.render import next_run_text
+from backup.run import RunOutcome
 from backup.snapshots import SnapshotInfo
 from backup.state import JobState, PartState, StateStore, lock_scheduler
 from backup.targets import Target
@@ -301,15 +302,6 @@ def test_check_notify_without_urls_is_not_a_failure(
     assert "nothing to test" in capsys.readouterr().out
 
 
-def test_run_result_shows_a_small_backup_in_its_own_unit() -> None:
-    now = datetime(2026, 1, 1)
-    small = cli.RunOutcome("shop", "success", now, now, data_added=2048)
-    none = cli.RunOutcome("shop", "success", now, now)
-
-    assert cli._describe(small) == "shop: success, 2.0 KiB added"  # pyright: ignore[reportPrivateUsage]
-    assert "added" not in cli._describe(none)  # pyright: ignore[reportPrivateUsage]
-
-
 def test_check_lists_the_dangling_backups(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
@@ -321,7 +313,7 @@ def test_check_lists_the_dangling_backups(
         SnapshotInfo("b2", when, ("job:old-app",), ("/x",), 1, "local"),
     ]
     monkeypatch.setattr(cli.Repository, "snapshots", lambda self, job=None: snapshots)
-    monkeypatch.setattr(cli.JobRunner, "maintain", lambda self, kind, name: cli.RunOutcome(name, "success", when, when))
+    monkeypatch.setattr(cli.JobRunner, "maintain", lambda self, kind, name: RunOutcome(name, "success", when, when))
 
     assert main(["check"], {**ENV, "BACKUP_STATE_DIR": str(tmp_path)}) == 0
 

@@ -194,7 +194,7 @@ def make_handler(token: str, triggers: Triggers, stop: threading.Event) -> type[
             job = triggers.job(name)
             if job is None or job.settings is None or not job.settings.allow_api.value:
                 if job is not None and job.problems:
-                    log.warning("API: job %s has problems and doesn't run: %s", name, "; ".join(job.problems))
+                    log.warning("[%s] has problems and doesn't run: %s", name, "; ".join(job.problems))
                 self._send(404, {"error": f"no job {name!r} that allows the API"})
                 return None
             return job
@@ -215,7 +215,7 @@ def make_handler(token: str, triggers: Triggers, stop: threading.Event) -> type[
             except KeyError:
                 self._send(404, {"error": f"no job {name!r} that allows the API"})
                 return
-            log.info("API: run of job %s %s%s", name, status, ", waiting for it" if wait else "")
+            log.info("[%s] API: run %s%s", name, status, ", waiting for it" if wait else "")
             if wait:
                 with contextlib.suppress(TimeoutError, CancelledError):
                     future.result(timeout)

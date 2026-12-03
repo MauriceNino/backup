@@ -18,6 +18,10 @@ YELLOW = "\033[33m"
 BLUE = "\033[34m"
 MAGENTA = "\033[35m"
 CYAN = "\033[36m"
+GRAY = "\033[90m"
+
+# Not a setting of a job: `debug` also shows the steps of a run and every restic command, in gray
+LOG_LEVEL_VARIABLE = "BACKUP_LOG_LEVEL"
 
 # The color of each kind of line, see `Style.icon`
 KIND_CODES = {"ok": (GREEN,), "info": (CYAN,), "warning": (YELLOW,), "error": (RED,)}
@@ -109,6 +113,7 @@ class LogFormatter(logging.Formatter):
 
     - `extra={"heading": True}`: a section heading, set apart from the lines before it
     - `extra={"rows": [...]}`: the details under the first line, given as columns so they can be colored
+    - `extra={"command": True}`: a command that was run (debug level), all gray
     """
 
     def __init__(self, style: Style) -> None:
@@ -117,6 +122,8 @@ class LogFormatter(logging.Formatter):
 
     def format(self, record: logging.LogRecord) -> str:
         style = self._look
+        if getattr(record, "command", False):
+            return style.paint(f"$ {record.getMessage()}", GRAY)
         if getattr(record, "heading", False) and record.levelno < logging.WARNING:
             title = record.getMessage()
             rule = style.rule * max(HEADING_WIDTH - len(title) - 1, 3)
@@ -155,9 +162,18 @@ class LogFormatter(logging.Formatter):
         return line
 
 
+def log_level(env: Mapping[str, str] | None = None) -> int:
+    """`BACKUP_LOG_LEVEL`: `info` (the default) or `debug`. Anything else is the default."""
+    env = os.environ if env is None else env
+    return logging.DEBUG if env.get(LOG_LEVEL_VARIABLE, "").strip().lower() == "debug" else logging.INFO
+
+
 def setup_logging() -> Style:
     style = detect_style(sys.stderr)
     handler = logging.StreamHandler(sys.stderr)
     handler.setFormatter(LogFormatter(style))
-    logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
+    logging.basicConfig(level=log_level(), handlers=[handler], force=True)
+    # Libraries (Docker's HTTP client, ...) have debug output of their own that nobody asked for
+    for noisy in ("urllib3", "apprise", "docker"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
     return style

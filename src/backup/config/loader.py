@@ -13,6 +13,7 @@ from backup.config.keys import KEYS, Layer, Value, parse_key
 from backup.config.model import LOCATION_FIELDS, GlobalConfig, Location, LocationConfig, YamlJob
 from backup.config.types import ListType, MountMode, NotifyOn, parse_location_name, split_list
 from backup.errors import ConfigError, ConfigProblems
+from backup.logs import LOG_LEVEL_VARIABLE
 
 DEFAULT_CONFIG_FILE = "/config/backup.yml"
 DEFAULT_STATE_DIR = "/state"
@@ -476,7 +477,8 @@ def load_global_config(env: Mapping[str, str]) -> GlobalConfig:
         problems.append(f"{overdue_factor.source}: overdue_factor has to be at least 1")
 
     warnings: list[str] = []
-    known = {ENV_PREFIX + name for name in _PLAIN_ENV} | set(_BLOCK_VARIABLES) | {IN_CONTAINER_VARIABLE}
+    known = {ENV_PREFIX + name for name in _PLAIN_ENV} | set(_BLOCK_VARIABLES)
+    known |= {IN_CONTAINER_VARIABLE, LOG_LEVEL_VARIABLE}
     for var in sorted(env):
         if var.startswith(ENV_PREFIX) and var not in known and _retired(var) is None:
             warnings.append(f"{var}: unknown environment variable, ignored")

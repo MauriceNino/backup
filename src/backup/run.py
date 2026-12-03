@@ -23,6 +23,7 @@ from backup.config.model import GlobalConfig, Location
 from backup.config.resolve import JobLocation
 from backup.containers import ContainerControl, StopError, StopGroup, StoppedStore, start_containers, stop_containers
 from backup.errors import ConfigError
+from backup.formatting import human_size
 from backup.hooks import Hook, HookContext, Phase, Result, parse_hooks, run_phase
 from backup.jobs import Job
 from backup.locks import LocationLocks
@@ -333,7 +334,7 @@ class JobRunner:
             ).failures
 
         targets = ", ".join(loc.name for loc in plan.locations)
-        log.info("[%s] starting, %s %s", name, "copying to" if not plan.direct else "backing up to", targets)
+        log.debug("[%s] starting, %s %s", name, "copying to" if not plan.direct else "backing up to", targets)
 
         # 1. pre
         pre_failed = False
@@ -391,7 +392,7 @@ class JobRunner:
                     progress.done(location, error="interrupted" if self._cancel.is_set() else str(error))
                     continue
                 progress.done(location)
-                log.info("[%s] copied to %s", name, location.name, extra={"ok": True})
+                log.debug("[%s] copied to %s", name, location.name, extra={"ok": True})
         elif plan.copies:
             names = ", ".join(loc.name for loc in plan.copies)
             log.warning("[%s] not copying to %s: nothing was saved to %s", name, names, plan.primary.name)
@@ -406,7 +407,7 @@ class JobRunner:
                 try:
                     repo = self._repo(location.name)
                     repo.forget(name, retention, by_part=settings.with_files)
-                    log.info("[%s] retention applied on %s: %s", name, location.name, retention)
+                    log.debug("[%s] retention applied on %s: %s", name, location.name, retention)
                 except ResticError as error:
                     progress.done(location, error=str(error))
 
@@ -423,22 +424,27 @@ class JobRunner:
                     result = "warning"
 
         finished = datetime.now().astimezone()
+        first = next((s for s in progress.snapshots.values()), None)
+        saved_id = snapshot_id()
+        details = f", snapshot {saved_id[:8]}" if saved_id else ""
+        if first and first.data_added is not None:
+            details += f", {human_size(first.data_added)} added"
         log.log(
             {"success": logging.INFO, "warning": logging.WARNING}.get(result, logging.ERROR),
-            "[%s] finished: %s in %.1fs",
+            "[%s] finished: %s in %.1fs%s",
             name,
             result,
             (finished - started).total_seconds(),
+            details,
             extra={"ok": result == "success"},
         )
-        first = next((s for s in progress.snapshots.values()), None)
         return RunOutcome(
             name,
             result,
             started,
             finished,
             tuple(progress.errors),
-            snapshot_id(),
+            saved_id,
             first.data_added if first else None,
             tuple(progress.results.values()),
             partial,
@@ -512,10 +518,16 @@ class JobRunner:
                 repo.ensure()
                 outcomes: list[BackupOutcome] = []
                 if stdin is not None:
-                    log.info("[%s] backing up from stdin (%s) to %s", name, stdin.kind, location.name)
+                    log.debug("[%s] backing up from stdin (%s) to %s", name, stdin.kind, location.name)
                     outcomes.append(repo.backup_command(stdin.argv, stdin.filename, stdin.tags, self._docker_env))
                 if stdin is None or files:
                     helper = job.mounts.helper
+                    log.debug(
+                        "[%s] backing up files (%s) to %s",
+                        name,
+                        ", ".join(s.target_path for s in files),
+                        location.name,
+                    )
                     outcomes.append(
                         repo.backup_paths(
                             paths, excludes, tags, helper=helper, env=self._docker_env if helper else None
@@ -532,13 +544,19 @@ class JobRunner:
                 progress.done(location, warning=f"the snapshot is incomplete: {saved.warning}")
             else:
                 progress.done(location)
-                log.info(
-                    "[%s] snapshot %s saved to %s",
-                    name,
-                    (saved.snapshot_id or "?")[:8],
-                    location.name,
-                    extra={"ok": True},
-                )
+                if len(outcomes) > 1:
+                    # stdin backup first, then the files
+                    ids = f"{(outcomes[0].snapshot_id or '?')[:8]} ({stdin.kind if stdin else 'stdin'}) + "
+                    ids += f"{(outcomes[-1].snapshot_id or '?')[:8]} (files)"
+                    log.debug("[%s] snapshots %s saved to %s", name, ids, location.name, extra={"ok": True})
+                else:
+                    log.debug(
+                        "[%s] snapshot %s saved to %s",
+                        name,
+                        (saved.snapshot_id or "?")[:8],
+                        location.name,
+                        extra={"ok": True},
+                    )
 
     # Maintenance
 

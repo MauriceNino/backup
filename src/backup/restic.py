@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import signal
 import subprocess
 import threading
@@ -131,6 +132,14 @@ class _Completed:
     stderr: str = ""
 
 
+def _log_command(args: Sequence[str], helper: bool = False) -> None:
+    """The command line of restic at debug level. Credentials are in its environment, never in the arguments."""
+    if log.isEnabledFor(logging.DEBUG):
+        log.debug(
+            "%srestic %s", "(in a helper container) " if helper else "", shlex.join(args), extra={"command": True}
+        )
+
+
 def _run(
     args: Sequence[str],
     env: Mapping[str, str],
@@ -141,6 +150,7 @@ def _run(
     wrapper: Sequence[str] = (),
 ) -> _Completed:
     """`wrapper` is a command line that runs restic for us, like `helper_argv`: it then runs in a helper container."""
+    _log_command(args, bool(wrapper))
     try:
         process = subprocess.Popen(  # noqa: S603
             [*wrapper, "restic", *args],
@@ -203,6 +213,7 @@ def _run(
 def _stream(args: Sequence[str], env: Mapping[str, str]) -> Iterator[str]:
     """The lines restic prints, as it prints them: a listing can have millions of them. Raises ResticError when it
     fails, and stops restic when the caller stops reading."""
+    _log_command(args)
     try:
         process = subprocess.Popen(  # noqa: S603
             ["restic", *args],  # noqa: S607
@@ -540,6 +551,7 @@ def restic_restore(
 def stream_file(location: Location, snapshot: str, path: str) -> Iterator[bytes]:
     """The content of a file of a snapshot (`restic dump`), in chunks. Raises ResticError when restic fails, also
     after some of it was read."""
+    _log_command(["dump", snapshot, path])
     try:
         process = subprocess.Popen(  # noqa: S603
             ["restic", "dump", snapshot, path],  # noqa: S607
@@ -574,6 +586,7 @@ def stream_file(location: Location, snapshot: str, path: str) -> Iterator[bytes]
 
 def run_raw(location: Location, args: Sequence[str]) -> int:
     """restic with the credentials of a location and the terminal of the caller. Returns its exit code."""
+    _log_command(args)
     try:
         return subprocess.run(["restic", *args], env=restic_env(location), check=False).returncode  # noqa: S603, S607
     except OSError as error:

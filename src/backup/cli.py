@@ -22,14 +22,13 @@ from backup.discovery import discover_jobs
 from backup.docker.client import DockerSource, DockerUnavailableError
 from backup.errors import ConfigProblems
 from backup.forget import find_dangling, forget_commands
-from backup.formatting import human_size
 from backup.healthcheck import problems as health_problems
 from backup.jobs import Job
-from backup.logs import BOLD, CYAN, DIM, KIND_CODES, Style, detect_output_style, setup_logging
+from backup.logs import BOLD, CYAN, Style, detect_output_style, setup_logging
 from backup.notify import Reporter, make_reporter, send_test_notifications
 from backup.render import mask_url, render_banner, render_config, render_jobs, render_locations
 from backup.restic import Repository, ResticError
-from backup.run import JobRunner, RunOutcome
+from backup.run import JobRunner
 from backup.scheduler import Scheduler, Task
 from backup.snapshots import SnapshotInfo
 from backup.state import StateStore, lock_scheduler
@@ -149,22 +148,6 @@ def cmd_locations(env: Mapping[str, str]) -> int:
         _err(f"Can't reach Docker, so the jobs of the locations aren't shown: {docker_error}\n")
         return 1
     return 0
-
-
-def _describe(outcome: RunOutcome, style: Style | None = None) -> str:
-    style = style or Style()
-    snapshot = f", snapshot {outcome.snapshot_id[:8]}" if outcome.snapshot_id else ""
-    added = f", {human_size(outcome.data_added)} added" if outcome.data_added is not None else ""
-    error = f": {outcome.error}" if outcome.error else ""
-    if not style.color:
-        return f"{outcome.job}: {outcome.result}{snapshot}{added}{error}"
-    kind = {"success": "ok", "warning": "warning", "failure": "error"}.get(outcome.result, "info")
-    codes = KIND_CODES[kind]
-    return (
-        f"{style.paint(style.icon(kind), BOLD, *codes)} {style.paint(outcome.job, BOLD)}: "
-        f"{style.paint(outcome.result, *codes)}{style.paint(snapshot + added, DIM)}"
-        f"{style.paint(error, *codes)}"
-    )
 
 
 def _reporter(config: GlobalConfig) -> Reporter:
@@ -314,7 +297,6 @@ def cmd_run(env: Mapping[str, str], names: Sequence[str], everything: bool, loca
     failed = bool(mistakes)
     for job in selected:
         outcome = runner.run(job, only=location)
-        _out(_describe(outcome, _out_style()) + "\n")
         failed = failed or outcome.result == "failure"
     source.close()
     return 1 if failed else 0

@@ -8,6 +8,12 @@ from tests.integration.conftest import Stack
 pytestmark = pytest.mark.integration
 
 APP = "bkint-app"
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def finished(run: "subprocess.CompletedProcess[str]", job: str, result: str) -> bool:
+    """Whether the log of a run says `[job] finished: result`, the log is on stderr and colored."""
+    return f"[{job}] finished: {result}" in _ANSI.sub("", run.stderr)
 
 
 def test_every_job_is_valid(stack: Stack) -> None:
@@ -22,7 +28,7 @@ def test_hooks_copies_and_restore_round_trip(stack: Stack) -> None:
     stack.exec("app", "mkdir -p /data/img && echo one > /data/a.txt && echo png > /data/img/p.png")
 
     run = stack.backup("run", APP)
-    assert f"{APP}: success" in run.stdout
+    assert finished(run, APP, "success")
 
     # pre, then post (which saw the backup succeed), then final with the result of the whole run
     assert stack.exec("app", "cat /data/hook.log").splitlines()[-3:] == ["pre", "post success", "final success"]
@@ -68,7 +74,7 @@ def test_a_failed_location_with_on_error_warn_is_only_a_warning(stack: Stack) ->
     run = stack.backup("run", "bkint-soft", check=False)
 
     assert run.returncode == 0
-    assert "bkint-soft: warning" in run.stdout
+    assert finished(run, "bkint-soft", "warning")
     assert "soft warning" in stack.exec("soft", "cat /data/hook.log")
     assert "bkint-soft" in stack.backup("snapshots", "bkint-soft", "--location", "local").stdout
 
@@ -78,7 +84,7 @@ def test_database_dump_and_restore(stack: Stack, wait_until) -> None:  # noqa: A
     assert wait_until(lambda: "accepting" in stack.exec("pg", "pg_isready -U shop"), 60)
     stack.exec("pg", f"{psql} 'create table t (n int); insert into t values (1), (2)'")
 
-    assert "bkint-pg: success" in stack.backup("run", "bkint-pg").stdout
+    assert finished(stack.backup("run", "bkint-pg"), "bkint-pg", "success")
     snapshots = stack.backup("snapshots", "bkint-pg", "--location", "rest").stdout
     assert "bkint-pg" in snapshots
     assert "/bkint-pg.sql" in stack.backup("files", "bkint-pg").stdout
@@ -94,7 +100,7 @@ def test_stopping_a_container_for_its_backup(stack: Stack) -> None:
 
     run = stack.backup("run", "bkint-files")
 
-    assert "bkint-files: success" in run.stdout
+    assert finished(run, "bkint-files", "success")
     assert stack.compose("ps", "-q", "files").stdout.strip() == started
     assert _started_at(stack, "files") != before
     assert stack.exec("backup", "ls /state/stopped | wc -l").strip() == "0"

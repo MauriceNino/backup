@@ -163,7 +163,7 @@ class Scheduler:
         self._found = {job.name: job for job in jobs}
         for job in jobs:
             if not job.ok:
-                log.error("Job %s has problems and isn't scheduled: %s", job.name, "; ".join(job.problems))
+                log.error("[%s] has problems and isn't scheduled: %s", job.name, "; ".join(job.problems))
         tasks = desired_tasks(jobs, self._config)
         added, removed = self._plan.update(tasks, now)
         self._announce(added)

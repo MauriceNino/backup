@@ -68,7 +68,7 @@ class StateStore:
         except FileNotFoundError:
             return JobState()
         except (OSError, ValueError) as error:
-            log.warning("Ignoring the unreadable state of %s: %s", job, error)
+            log.warning("[%s] ignoring the unreadable state: %s", job, error)
             return JobState()
         known = {f.name for f in fields(JobState)} - {"locations"}
         state = JobState(**{k: v for k, v in data.items() if k in known})
@@ -85,7 +85,7 @@ class StateStore:
             temporary.replace(self._path(job))
         except OSError as error:
             # A full or read-only state volume must not fail the backup that just succeeded
-            log.error("Can't save the state of %s in %s: %s", job, self.directory, error.strerror)
+            log.error("[%s] can't save the state in %s: %s", job, self.directory, error.strerror)
 
     def names(self) -> list[str]:
         if not self.directory.is_dir():

@@ -81,6 +81,7 @@ The key is the job's name. `container` is required, and `enable: false` switches
 | `BACKUP_CONFIG`          | The path of the [configuration file](#the-configuration-file). Default `/config/backup.yml`.                     |
 | `BACKUP_API_LISTEN`      | The address of the [HTTP API](./api.mdx), like `:8080`. Off by default.                                          |
 | `BACKUP_API_TOKEN`       | The token of the API. Required with `BACKUP_API_LISTEN`.                                                         |
+| `BACKUP_LOG_LEVEL`       | `info` or `debug`. `debug` also logs every step of a run and each restic command, in gray. Default `info`.       |
 | `TZ`                     | The time zone of schedules and output. Default UTC.                                                              |
 
 Each `BACKUP_*` variable in this table also has a `_FILE` variant that reads the value from a file, like
