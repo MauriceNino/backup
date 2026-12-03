@@ -31,6 +31,21 @@ shop-broken:
   label backup.schedul: unknown key 'schedul'
 ```
 
+## locations
+
+```bash
+cli locations
+```
+
+Lists every location with its repository (passwords masked), mode, next and last prune and check, and the jobs that use
+it.
+
+```text
+LOCATION  REPOSITORY            MODE    PRUNE             CHECK             LAST PRUNE           LAST CHECK           JOBS
+local     /repos/local          direct  2026-12-06 00:00  -                 ok 2026-11-29 00:00  never                shop-app, shop-db
+s3        s3:s3.example.com/b   copy    2026-12-06 00:00  2026-12-06 06:00  ok 2026-11-29 00:00  FAILED 2026-11-29 06:00  shop-db
+```
+
 ## config
 
 ```bash

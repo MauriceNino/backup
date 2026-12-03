@@ -26,7 +26,7 @@ from backup.healthcheck import problems as health_problems
 from backup.jobs import Job
 from backup.logs import BOLD, DIM, KIND_CODES, Style, detect_output_style, setup_logging
 from backup.notify import Reporter, make_reporter
-from backup.render import render_banner, render_config, render_jobs
+from backup.render import render_banner, render_config, render_jobs, render_locations
 from backup.run import JobRunner, RunOutcome
 from backup.scheduler import Scheduler, Task
 from backup.state import StateStore
@@ -40,6 +40,7 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", metavar="COMMAND")
     commands.add_parser("config", help="show the effective configuration, secrets masked, and where each value is from")
     commands.add_parser("jobs", help="list the jobs with their schedules, locations and last result")
+    commands.add_parser("locations", help="list the locations with their repositories, maintenance and jobs")
     commands.add_parser("serve", help="run the jobs on their schedules (the default of the image)")
     run = commands.add_parser("run", help="run jobs now")
     run.add_argument("jobs", nargs="*", metavar="JOB", help="the jobs to run")
@@ -106,6 +107,19 @@ def cmd_jobs(env: Mapping[str, str]) -> int:
         return 1
     _out(render_jobs(jobs, datetime.now().astimezone(), StateStore(config.state_dir.value).all(), _out_style()))
     return 1 if any(job.problems for job in jobs) else 0
+
+
+def cmd_locations(env: Mapping[str, str]) -> int:
+    config = _load(env)
+    if config is None:
+        return 1
+    jobs, docker_error = discover(config, env)
+    store = StateStore(config.state_dir.value)
+    _out(render_locations(config, jobs, datetime.now().astimezone(), store.all_maintenance(), _out_style()))
+    if jobs is None:
+        _err(f"Can't reach Docker, so the jobs of the locations aren't shown: {docker_error}\n")
+        return 1
+    return 0
 
 
 def _describe(outcome: RunOutcome, style: Style | None = None) -> str:
@@ -351,6 +365,8 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None
             return cmd_serve(env)
         case "run":
             return cmd_run(env, args.jobs, args.all, args.location)
+        case "locations":
+            return cmd_locations(env)
         case "check":
             return cmd_check(env, args.location)
         case "_exec":

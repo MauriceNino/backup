@@ -1,4 +1,4 @@
-"""Text output of `backup config` and `backup jobs`. Secrets are masked here, nothing else prints them."""
+"""Text output of `backup config`, `backup jobs` and `backup locations`. Secrets are masked here, only here."""
 
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -11,7 +11,7 @@ from backup.config.resolve import JobSettings
 from backup.config.types import Schedule
 from backup.jobs import Job
 from backup.logs import BOLD, CYAN, DIM, GREEN, RED, YELLOW, Style
-from backup.state import JobState
+from backup.state import JobState, PartState
 
 MASK = "****"
 _URL_PASSWORD = re.compile(r"(://[^/:@\s]+:)[^@\s]+(@)")
@@ -286,7 +286,7 @@ def next_run_text(schedule: Schedule, now: datetime) -> str:
     return schedule.next_after(now).strftime("%Y-%m-%d %H:%M")
 
 
-def last_run_text(state: JobState | None, style: Style | None = None) -> str:
+def last_run_text(state: JobState | PartState | None, style: Style | None = None) -> str:
     """`ok 2026-11-30 04:00`, with an icon in front when the style has color."""
     if state is None or state.last_finished is None or state.last_result is None:
         return "never"
@@ -298,9 +298,9 @@ def last_run_text(state: JobState | None, style: Style | None = None) -> str:
     return text
 
 
-def _jobs_codes(column: int, text: str) -> Sequence[str]:
-    """The colors of single cells of the jobs table: the result of the last run, problems."""
-    if column == 5:
+def _jobs_codes(column: int, text: str, result_column: int = 5) -> Sequence[str]:
+    """The colors of single cells of a table of runs: the result of the last run, problems."""
+    if column == result_column:
         for marker, codes in (("FAILED", (RED,)), ("warning", (YELLOW,)), (" ok ", (GREEN,)), ("never", (DIM,))):
             if marker in f" {text} " or text == marker:
                 return codes
@@ -349,4 +349,59 @@ def render_jobs(
         lines += ["", style.paint(f"{job.name}:", BOLD)] + [
             f"  {style.paint(problem, RED)}" for problem in job.problems
         ]
+    return "\n".join(lines) + "\n"
+
+
+def _locations_codes(column: int, text: str) -> Sequence[str]:
+    # The last prune and the last check
+    return _jobs_codes(column, text, 4) or _jobs_codes(column, text, 5)
+
+
+def render_locations(
+    config: GlobalConfig,
+    jobs: Sequence[Job] | None,
+    now: datetime,
+    maintenance: Mapping[str, Mapping[str, PartState]] | None = None,
+    style: Style | None = None,
+) -> str:
+    """The locations with how they are served and maintained, and (when the jobs are known) which jobs use them."""
+    style = style or Style()
+    if not config.locations:
+        return style.paint("No locations: define them in BACKUP_LOCATIONS.", DIM) + "\n"
+    maintenance = maintenance or {}
+    rows: list[tuple[str, ...]] = [
+        ("LOCATION", "REPOSITORY", "MODE", "PRUNE", "CHECK", "LAST PRUNE", "LAST CHECK", "JOBS")
+    ]
+    for name, entry in sorted(config.locations.items()):
+        loc = entry.location
+        tasks = maintenance.get(name, {})
+        users = (
+            "?"
+            if jobs is None
+            else ", ".join(
+                sorted(
+                    job.name for job in jobs if job.settings and name in [used.name for used in job.settings.locations]
+                )
+            )
+            or "-"
+        )
+        rows.append(
+            (
+                name,
+                mask_repository(loc.repository),
+                loc.mode,
+                next_run_text(loc.prune_schedule, now),
+                next_run_text(loc.check_schedule, now) if loc.check_schedule else "-",
+                last_run_text(tasks.get("prune"), style),
+                last_run_text(tasks.get("check"), style),
+                users,
+            )
+        )
+    lines = table(
+        rows,
+        style=style,
+        header=True,
+        columns=((BOLD,), (), (), (CYAN,), (CYAN,), (), (), ()),
+        cell_codes=_locations_codes,
+    )
     return "\n".join(lines) + "\n"

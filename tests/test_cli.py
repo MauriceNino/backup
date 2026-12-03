@@ -190,6 +190,21 @@ class TestSelectRuns:
         assert select_runs(jobs, ["two"], False, "a") == ([jobs[1]], [])
 
 
+def test_locations(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    fake_docker(monkeypatch, [DUMP_LABELS])
+    StateStore(tmp_path).put_maintenance(
+        "local", {"check": PartState(last_result="failure", last_finished="2026-11-30T04:00:00+00:00")}
+    )
+
+    assert main(["locations"], {**ENV, "BACKUP_STATE_DIR": str(tmp_path)}) == 0
+
+    out = capsys.readouterr().out
+    assert "LOCATION" in out
+    assert "/repos/local" in out
+    assert "FAILED 2026-11-30" in out
+    assert "c0" in out
+
+
 def test_run_result_shows_a_small_backup_in_its_own_unit() -> None:
     now = datetime(2026, 1, 1)
     small = cli.RunOutcome("shop", "success", now, now, data_added=2048)
