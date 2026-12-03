@@ -195,3 +195,10 @@ def test_make_reporter() -> None:
     assert none_rejected == []
     quiet.run_finished(None, Summary("a", "", "failure"))
     assert isinstance(reporter, Reporter)
+
+
+def test_send_test_notifications_reports_each_url() -> None:
+    from backup.notify import send_test_notifications
+
+    assert send_test_notifications(["nope://x"]) == ["invalid"]
+    assert send_test_notifications([]) == []

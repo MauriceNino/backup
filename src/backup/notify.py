@@ -206,3 +206,24 @@ def make_reporter(urls: Sequence[str], on: Sequence[NotifyOn]) -> tuple[Reporter
     """The reporter for the configuration, and the positions (from 1) of the notification URLs Apprise can't use."""
     notifier = AppriseNotifier(urls) if urls else None
     return Reporter(notifier, on, HttpPinger()), (notifier.rejected if notifier else [])
+
+
+TestResult = Literal["sent", "failed", "invalid"]
+
+
+def send_test_notifications(urls: Sequence[str]) -> list[TestResult]:
+    """Send a test summary to each URL on its own, whatever `notifications.on` says, and say how it went for each one
+    (in the order of `urls`). Pings are left out: a ping to a monitoring service would count as a run that succeeded."""
+    summary = Summary(
+        "[backup] test notification",
+        "This is a test from `backup check --notify`. Notifications reach you, nothing needs to be done.",
+        "success",
+    )
+    results: list[TestResult] = []
+    for url in urls:
+        notifier = AppriseNotifier([url])
+        if notifier.rejected:
+            results.append("invalid")
+        else:
+            results.append("sent" if notifier.send(summary) else "failed")
+    return results

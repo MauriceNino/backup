@@ -190,6 +190,42 @@ class TestSelectRuns:
         assert select_runs(jobs, ["two"], False, "a") == ([jobs[1]], [])
 
 
+def test_check_reports_every_part(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    fake_docker(monkeypatch, [{"backup.enable": "true", "backup.nope": "1"}])
+    StateStore(tmp_path).put("shop-db", JobState(last_result="failure", last_error="disk full"))
+
+    assert main(["check", "--no-repos"], {**ENV, "BACKUP_STATE_DIR": str(tmp_path)}) == 1
+
+    out = capsys.readouterr().out
+    assert "unknown key 'nope'" in out
+    assert "shop-db: the last run failed (disk full)" in out
+    assert "Repositories" not in out
+
+
+def test_check_all_good(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    fake_docker(monkeypatch, [DUMP_LABELS])
+
+    assert main(["check", "--no-repos"], {**ENV, "BACKUP_STATE_DIR": str(tmp_path)}) == 0
+
+    out = capsys.readouterr().out
+    assert "1 job" in out
+    assert "no failed or overdue runs" in out
+
+
+def test_check_without_docker_fails(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    fake_docker(monkeypatch, [], error="connection refused")
+
+    assert main(["check", "--no-repos"], ENV) == 1
+    assert "can't reach Docker: connection refused" in capsys.readouterr().out
+
+
+def test_check_unknown_location(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["check", "--location", "nope"], ENV) == 2
+    assert "Unknown location 'nope'" in capsys.readouterr().err
+
+
 def test_locations(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
     fake_docker(monkeypatch, [DUMP_LABELS])
     StateStore(tmp_path).put_maintenance(
@@ -203,6 +239,35 @@ def test_locations(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixtur
     assert "/repos/local" in out
     assert "FAILED 2026-11-30" in out
     assert "c0" in out
+
+
+def test_check_notify_tests_every_url(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    fake_docker(monkeypatch, [DUMP_LABELS])
+    monkeypatch.setattr(cli, "send_test_notifications", lambda urls: ["sent", "failed", "invalid"][: len(urls)])
+    env = {
+        **ENV,
+        "BACKUP_STATE_DIR": str(tmp_path),
+        "BACKUP_NOTIFICATIONS": "urls:\n  - json://one/token\n  - json://two/token\n  - nope://x/token\n",
+    }
+
+    assert main(["check", "--no-repos", "--notify"], env) == 1
+
+    out = capsys.readouterr().out
+    assert "URL 1 (json://****): test notification sent" in out
+    assert "URL 2 (json://****): couldn't be reached" in out
+    assert "URL 3 (nope://****): isn't a URL Apprise understands" in out
+    assert "token" not in out
+
+
+def test_check_notify_without_urls_is_not_a_failure(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    fake_docker(monkeypatch, [DUMP_LABELS])
+
+    assert main(["check", "--no-repos", "--notify"], {**ENV, "BACKUP_STATE_DIR": str(tmp_path)}) == 0
+    assert "nothing to test" in capsys.readouterr().out
 
 
 def test_run_result_shows_a_small_backup_in_its_own_unit() -> None:

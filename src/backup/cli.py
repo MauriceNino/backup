@@ -24,9 +24,9 @@ from backup.errors import ConfigProblems
 from backup.formatting import human_size
 from backup.healthcheck import problems as health_problems
 from backup.jobs import Job
-from backup.logs import BOLD, DIM, KIND_CODES, Style, detect_output_style, setup_logging
-from backup.notify import Reporter, make_reporter
-from backup.render import render_banner, render_config, render_jobs, render_locations
+from backup.logs import BOLD, CYAN, DIM, KIND_CODES, Style, detect_output_style, setup_logging
+from backup.notify import Reporter, make_reporter, send_test_notifications
+from backup.render import mask_url, render_banner, render_config, render_jobs, render_locations
 from backup.run import JobRunner, RunOutcome
 from backup.scheduler import Scheduler, Task
 from backup.state import StateStore
@@ -46,8 +46,14 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("jobs", nargs="*", metavar="JOB", help="the jobs to run")
     run.add_argument("--all", action="store_true", help="run every job")
     run.add_argument("--location", metavar="NAME", help="only serve this location of the jobs")
-    check = commands.add_parser("check", help="check the repositories of the locations")
-    check.add_argument("--location", metavar="NAME", help="only check this location")
+    check = commands.add_parser(
+        "check", help="check the configuration, the jobs, the state of the runs and the repositories"
+    )
+    check.add_argument("--location", metavar="NAME", help="only check the repository of this location")
+    check.add_argument(
+        "--no-repos", action="store_true", help="skip the check of the repositories, which reads from the remotes"
+    )
+    check.add_argument("--notify", action="store_true", help="also send a test notification to every notification URL")
     commands.add_parser("healthcheck", help="exit 1 if a job failed or is overdue")
     add_parsers(commands)
     cli_helpers.add_parsers(commands)
@@ -285,31 +291,88 @@ def cmd_run(env: Mapping[str, str], names: Sequence[str], everything: bool, loca
     return 1 if failed else 0
 
 
-def cmd_check(env: Mapping[str, str], location: str | None) -> int:
+def cmd_check(env: Mapping[str, str], location: str | None, repositories: bool = True, notify: bool = False) -> int:
+    """Everything that can be wrong, in the order of what it takes: the configuration, the jobs, what the last runs left
+    in the state, and (it reads from the remotes, so it is the slowest) the repositories."""
     config = _load(env)
     if config is None:
         return 1
     if location is not None and location not in config.locations:
         _err(f"Unknown location {location!r}. Locations: {', '.join(config.locations) or 'none'}\n")
         return 2
-    setup_logging()
-    cancel = threading.Event()
-
-    def interrupt(_signum: int, _frame: object) -> None:
-        cancel.set()
-
-    signal.signal(signal.SIGINT, interrupt)
-    signal.signal(signal.SIGTERM, interrupt)
-    runner = JobRunner(config, StateStore(config.state_dir.value), in_container=_no_docker, cancel=cancel)
+    style = _out_style()
     failed = False
-    for name in [location] if location else list(config.locations):
-        outcome = runner.maintain("check", name)
-        style = _out_style()
-        if outcome.result == "success":
-            _out(style.mark("ok", f"{name}: ok") + "\n")
-        else:
-            _out(style.mark("error", f"{name}: {outcome.error}") + "\n")
-        failed = failed or outcome.result == "failure"
+
+    printed: list[str] = []
+
+    def heading(title: str) -> None:
+        _out(("\n" if printed else "") + style.paint(title, BOLD, CYAN) + "\n")
+        printed.append(title)
+
+    heading("Configuration")
+    _out(style.mark("ok", "valid") + "\n")
+    for warning in config.warnings:
+        _out(style.mark("warning", warning) + "\n")
+
+    heading("Jobs")
+    jobs, docker_error = discover(config, env)
+    if jobs is None:
+        _out(style.mark("error", f"can't reach Docker: {docker_error}") + "\n")
+        failed = True
+    else:
+        for job in jobs:
+            for problem in job.problems:
+                _out(style.mark("error", f"{job.name}: {problem}") + "\n")
+                failed = True
+        if not any(job.problems for job in jobs):
+            _out(style.mark("ok", f"{len(jobs)} {'job' if len(jobs) == 1 else 'jobs'}") + "\n")
+
+    heading("Runs")
+    store = StateStore(config.state_dir.value)
+    found = health_problems(
+        store.all(), datetime.now().astimezone(), config.overdue_factor.value, maintenance=store.all_maintenance()
+    )
+    for problem in found:
+        _out(style.mark("error", problem) + "\n")
+    if found:
+        failed = True
+    else:
+        _out(style.mark("ok", "no failed or overdue runs") + "\n")
+
+    if notify:
+        heading("Notifications")
+        setup_logging()
+        urls = config.notification_urls.value
+        if not urls:
+            _out(style.mark("warning", "no notification URLs are configured, nothing to test") + "\n")
+        for number, (url, result) in enumerate(zip(urls, send_test_notifications(urls), strict=True), start=1):
+            # Never the URL itself, it holds the token: its scheme says which service it is
+            label = f"URL {number} ({mask_url(url)})"
+            if result == "sent":
+                _out(style.mark("ok", f"{label}: test notification sent") + "\n")
+            else:
+                reason = "isn't a URL Apprise understands" if result == "invalid" else "couldn't be reached"
+                _out(style.mark("error", f"{label}: {reason}") + "\n")
+                failed = True
+
+    if repositories:
+        heading("Repositories")
+        setup_logging()
+        cancel = threading.Event()
+
+        def interrupt(_signum: int, _frame: object) -> None:
+            cancel.set()
+
+        signal.signal(signal.SIGINT, interrupt)
+        signal.signal(signal.SIGTERM, interrupt)
+        runner = JobRunner(config, store, in_container=_no_docker, cancel=cancel)
+        for name in [location] if location else list(config.locations):
+            outcome = runner.maintain("check", name)
+            if outcome.result == "success":
+                _out(style.mark("ok", f"{name}: ok") + "\n")
+            else:
+                _out(style.mark("error", f"{name}: {outcome.error}") + "\n")
+            failed = failed or outcome.result == "failure"
     return 1 if failed else 0
 
 
@@ -368,7 +431,7 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None
         case "locations":
             return cmd_locations(env)
         case "check":
-            return cmd_check(env, args.location)
+            return cmd_check(env, args.location, not args.no_repos, args.notify)
         case "_exec":
             return cli_helpers.run_exec(args.container, args.user, args.argv, env)
         case "_sqlite":
