@@ -1,6 +1,8 @@
 """Which jobs to remove from the repositories (`backup forget-job`): the ones that were named, or the ones that don't
-exist on this host any more and haven't made a snapshot for a while. No restic and no Docker in here."""
+exist on this host any more and haven't made a snapshot for a while; and which snapshots no job makes any more
+(`backup check`). No restic and no Docker in here."""
 
+import shlex
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -32,6 +34,35 @@ def _entries(found: Mapping[str, Sequence[SnapshotInfo]], job: str) -> list[Forg
         if mine:
             entries.append(ForgetEntry(job, location, mine))
     return entries
+
+
+def find_dangling(
+    found: Mapping[str, Sequence[SnapshotInfo]], jobs: Mapping[str, Collection[str] | None]
+) -> list[ForgetEntry]:
+    """The snapshots no job makes any more (`backup check`): of jobs that are gone, and of jobs that don't back up to
+    that location any more. `jobs` are the locations of each job on this host now, None when its labels can't be read,
+    so all of its snapshots are kept. Snapshots without a job tag weren't made by us and are left alone."""
+    entries: list[ForgetEntry] = []
+    for location, snapshots in found.items():
+        for job in sorted({s.job for s in snapshots if s.job}):
+            if job in jobs and (jobs[job] is None or location in (jobs[job] or ())):
+                continue
+            entries.append(ForgetEntry(job, location, tuple(s for s in snapshots if s.job == job)))
+    return entries
+
+
+def forget_commands(entries: Sequence[ForgetEntry], existing: Collection[str], location: str | None) -> list[str]:
+    """The `forget-job` commands that remove `entries`: one for all the jobs that are gone, and one for each location
+    a job that is still there doesn't back up to any more (that one takes --force)."""
+    gone = sorted({e.job for e in entries if e.job not in existing})
+    commands: list[str] = []
+    if gone:
+        only = f" --location {shlex.quote(location)}" if location else ""
+        commands.append(f"cli forget-job {' '.join(shlex.quote(job) for job in gone)}{only}")
+    for entry in entries:
+        if entry.job in existing:
+            commands.append(f"cli forget-job {shlex.quote(entry.job)} --location {shlex.quote(entry.location)} --force")
+    return commands
 
 
 def plan_forget(

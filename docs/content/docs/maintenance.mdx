@@ -38,6 +38,11 @@ docker compose exec backup cli forget-job --unseen-for 90        # every job tha
 
 The space comes back with the next prune, or right away with `--prune`.
 
+`cli check` lists these under **Dangling backups**: the snapshots of jobs that are gone, and those a job left in a
+location it doesn't back up to any more. It prints the `forget-job` commands that remove them, and only warns: keeping
+the history of a removed app can be on purpose. A stopped container counts as gone there too, unless
+`BACKUP_INCLUDE_STOPPED=true`.
+
 ## Running restic yourself
 
 ```bash

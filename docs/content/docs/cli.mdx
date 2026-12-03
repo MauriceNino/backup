@@ -116,6 +116,10 @@ locations, as described in [Prune and check](./maintenance.mdx#prune-and-check).
 notification to every [notification URL](./notifications.mdx), whatever `notifications.on` says, and tells you which
 ones arrived. The `ping` URLs of the jobs are not called, as monitoring would count that as a run that succeeded.
 
+With the repositories, it also lists the dangling backups: snapshots of jobs that are gone, or of a location a job
+doesn't back up to any more, with the [`forget-job`](#forget-job) commands that remove them. These are warnings and
+don't make the check fail.
+
 ```text
 Configuration
 ✓ valid
@@ -128,6 +132,11 @@ Runs
 
 Repositories
 ✓ local: ok
+
+Dangling backups
+▲ old-app in local: 14 snapshots, newest 2026-09-02, the job is gone
+Remove them with:
+  cli forget-job old-app
 ```
 
 ## healthcheck

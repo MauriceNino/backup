@@ -21,14 +21,17 @@ from backup.containers import StoppedStore, recover
 from backup.discovery import discover_jobs
 from backup.docker.client import DockerSource, DockerUnavailableError
 from backup.errors import ConfigProblems
+from backup.forget import find_dangling, forget_commands
 from backup.formatting import human_size
 from backup.healthcheck import problems as health_problems
 from backup.jobs import Job
 from backup.logs import BOLD, CYAN, DIM, KIND_CODES, Style, detect_output_style, setup_logging
 from backup.notify import Reporter, make_reporter, send_test_notifications
 from backup.render import mask_url, render_banner, render_config, render_jobs, render_locations
+from backup.restic import Repository, ResticError
 from backup.run import JobRunner, RunOutcome
 from backup.scheduler import Scheduler, Task
+from backup.snapshots import SnapshotInfo
 from backup.state import StateStore, lock_scheduler
 
 log = logging.getLogger("backup")
@@ -400,7 +403,39 @@ def cmd_check(env: Mapping[str, str], location: str | None, repositories: bool =
             else:
                 _out(style.mark("error", f"{name}: {outcome.error}") + "\n")
             failed = failed or outcome.result == "failure"
+
+        heading("Dangling backups")
+        _check_dangling(config, jobs, location, cancel, style)
     return 1 if failed else 0
+
+
+def _check_dangling(
+    config: GlobalConfig, jobs: Sequence[Job] | None, location: str | None, cancel: threading.Event, style: Style
+) -> None:
+    """The snapshots no job makes any more. They are only a warning: keeping the history of a removed app can be on
+    purpose, and `forget-job` deletes it for good."""
+    if jobs is None:
+        _out(style.mark("warning", "can't tell without Docker which jobs are gone") + "\n")
+        return
+    found: dict[str, list[SnapshotInfo]] = {}
+    for name in [location] if location else list(config.locations):
+        try:
+            found[name] = Repository(name, config.locations[name].location, cancel).snapshots()
+        except ResticError as error:
+            _out(style.mark("warning", f"{name}: can't list the snapshots: {error}") + "\n")
+    current = {job.name: None if job.settings is None else [loc.name for loc in job.settings.locations] for job in jobs}
+    entries = find_dangling(found, current)
+    if not entries:
+        _out(style.mark("ok", "every snapshot belongs to a job") + "\n")
+        return
+    for entry in entries:
+        why = "the job is gone" if entry.job not in current else f"{entry.job} doesn't back up to {entry.location} now"
+        count = f"{len(entry.snapshots)} {'snapshot' if len(entry.snapshots) == 1 else 'snapshots'}"
+        newest = entry.newest.astimezone().strftime("%Y-%m-%d")
+        _out(style.mark("warning", f"{entry.job} in {entry.location}: {count}, newest {newest}, {why}") + "\n")
+    _out("Remove them with:\n")
+    for command in forget_commands(entries, current, location):
+        _out("  " + style.paint(command, BOLD) + "\n")
 
 
 def _no_docker(*_args: object, **_kwargs: object) -> CommandResult:

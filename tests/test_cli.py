@@ -11,6 +11,7 @@ from backup.config.model import GlobalConfig
 from backup.config.types import Schedule
 from backup.jobs import Job, build_jobs
 from backup.render import next_run_text
+from backup.snapshots import SnapshotInfo
 from backup.state import JobState, PartState, StateStore, lock_scheduler
 from backup.targets import Target
 
@@ -307,3 +308,25 @@ def test_run_result_shows_a_small_backup_in_its_own_unit() -> None:
 
     assert cli._describe(small) == "shop: success, 2.0 KiB added"  # pyright: ignore[reportPrivateUsage]
     assert "added" not in cli._describe(none)  # pyright: ignore[reportPrivateUsage]
+
+
+def test_check_lists_the_dangling_backups(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    fake_docker(monkeypatch, [DUMP_LABELS])
+    when = datetime(2026, 11, 1, 12, 0).astimezone()
+    snapshots = [
+        SnapshotInfo("a1", when, ("job:c0",), ("/x",), 1, "local"),
+        SnapshotInfo("b1", when, ("job:old-app",), ("/x",), 1, "local"),
+        SnapshotInfo("b2", when, ("job:old-app",), ("/x",), 1, "local"),
+    ]
+    monkeypatch.setattr(cli.Repository, "snapshots", lambda self, job=None: snapshots)
+    monkeypatch.setattr(cli.JobRunner, "maintain", lambda self, kind, name: cli.RunOutcome(name, "success", when, when))
+
+    assert main(["check"], {**ENV, "BACKUP_STATE_DIR": str(tmp_path)}) == 0
+
+    out = capsys.readouterr().out
+    assert "Dangling backups" in out
+    assert "old-app in local: 2 snapshots, newest 2026-11-01, the job is gone" in out
+    assert "cli forget-job old-app" in out
+    assert "c0 in" not in out

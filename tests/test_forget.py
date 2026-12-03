@@ -2,7 +2,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from backup.forget import ForgetError, plan_forget
+from backup.forget import ForgetError, find_dangling, forget_commands, plan_forget
 from backup.snapshots import SnapshotInfo
 
 NOW = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
@@ -84,3 +84,30 @@ def test_names_or_days_not_both_and_not_neither() -> None:
         plan_forget({}, set(), [], None, NOW)
     with pytest.raises(ForgetError, match="Name the jobs"):
         plan_forget({}, set(), ["a"], 30, NOW)
+
+
+class TestDangling:
+    def test_gone_jobs_and_locations_a_job_left(self) -> None:
+        found = {
+            "local": [snap("old", 5), snap("shop", 1), snap("moved", 3)],
+            "s3": [snap("old", 5, "s3"), snap("shop", 1, "s3"), snap("broken", 2, "s3")],
+        }
+        jobs: dict[str, list[str] | None] = {"shop": ["local", "s3"], "moved": ["s3"], "broken": None}
+
+        entries = find_dangling(found, jobs)
+
+        assert [(e.job, e.location, len(e.snapshots)) for e in entries] == [
+            ("moved", "local", 1),
+            ("old", "local", 1),
+            ("old", "s3", 1),
+        ]
+        assert forget_commands(entries, jobs, None) == [
+            "cli forget-job old",
+            "cli forget-job moved --location local --force",
+        ]
+        assert forget_commands(entries[1:2], jobs, "local") == ["cli forget-job old --location local"]
+
+    def test_snapshots_without_a_job_are_left_alone(self) -> None:
+        untagged = SnapshotInfo("x", NOW, (), ("/data",), 1, "local")
+
+        assert find_dangling({"local": [untagged]}, {}) == []
