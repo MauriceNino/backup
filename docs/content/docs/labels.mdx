@@ -31,14 +31,14 @@ Entries in [`BACKUP_JOBS`](./configuration.mdx#jobs-for-containers-without-label
 
 ## What to back up
 
-| Label                         | Meaning                                                                                                                        |
-| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `backup.paths`                | Paths in the container to back up. Default: all volumes. See [Back up files](./files.mdx).                                     |
-| `backup.exclude`              | Patterns of files to leave out.                                                                                                |
-| `backup.stdin.preset`         | A database dump instead of files: `postgres`, `mariadb`, `mysql` or `sqlite:<path>`. See [Back up databases](./databases.mdx). |
-| `backup.stdin.command`        | A command whose output is backed up instead of files.                                                                          |
-| `backup.stdin.restore`        | The command that loads the output of `backup.stdin.command` back.                                                              |
-| `backup.stdin.file-extension` | The extension of the file in the snapshot. Default `bin`, `sql` for the SQL presets.                                           |
+| Label                         | Meaning                                                                                                                                                               |
+| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `backup.paths`                | Paths in the container to back up. Default: all volumes. See [Back up files](./files.mdx).                                                                            |
+| `backup.exclude`              | Patterns of files to leave out.                                                                                                                                       |
+| `backup.stdin.preset`         | A database dump instead of files (or next to them, with `backup.paths`): `postgres`, `mariadb`, `mysql` or `sqlite:<path>`. See [Back up databases](./databases.mdx). |
+| `backup.stdin.command`        | A command whose output is backed up instead of files (or next to them, with `backup.paths`).                                                                          |
+| `backup.stdin.restore`        | The command that loads the output of `backup.stdin.command` back.                                                                                                     |
+| `backup.stdin.file-extension` | The extension of the file in the snapshot. Default `bin`, `sql` for the SQL presets.                                                                                  |
 
 ## Around the backup
 

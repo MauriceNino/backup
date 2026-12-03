@@ -27,8 +27,16 @@ from backup.hooks import Hook, HookContext, Phase, Result, parse_hooks, run_phas
 from backup.jobs import Job
 from backup.locks import LocationLocks
 from backup.notify import Reporter, Summary, summarize_maintenance, summarize_run
-from backup.restic import BackupOutcome, Repo, Repository, ResticError, job_tag, translate_excludes
-from backup.snapshots import source_tag
+from backup.restic import (
+    BackupOutcome,
+    Repo,
+    Repository,
+    ResticError,
+    job_tag,
+    literal_exclude,
+    translate_excludes,
+)
+from backup.snapshots import FILES_TAG, source_tag
 from backup.state import PartState, StateStore
 from backup.stdin import StdinPlan, plan_stdin
 
@@ -38,6 +46,18 @@ _SEVERITY: dict[Result, int] = {"success": 0, "warning": 1, "failure": 2}
 
 
 RepoFactory = Callable[[str, Location], Repo]
+
+
+def _combine(outcomes: Sequence[BackupOutcome]) -> BackupOutcome:
+    """One outcome for the snapshots of a run in one location: the stdin backup and the files, when there are both. The
+    id is the one of the last (the files), the data added is that of both."""
+    if len(outcomes) == 1:
+        return outcomes[0]
+    added = [o.data_added for o in outcomes if o.data_added is not None]
+    warnings = [o.warning for o in outcomes if o.warning]
+    return BackupOutcome(
+        outcomes[-1].snapshot_id, sum(added) if added else None, "; ".join(warnings) if warnings else None
+    )
 
 
 def worse(a: Result, b: Result) -> Result:
@@ -384,7 +404,8 @@ class JobRunner:
                 if outcome is None or not outcome.saved or retention is None or retention.is_empty:
                     continue
                 try:
-                    self._repo(location.name).forget(name, retention)
+                    repo = self._repo(location.name)
+                    repo.forget(name, retention, by_part=settings.with_files)
                     log.info("[%s] retention applied on %s: %s", name, location.name, retention)
                 except ResticError as error:
                     progress.done(location, error=str(error))
@@ -451,9 +472,18 @@ class JobRunner:
         assert job.mounts is not None
         name = job.name
         stdin: StdinPlan | None = None
-        paths = [source.local_path for source in job.mounts.sources]
-        tags = [job_tag(name), *(source_tag(s.local_path, s.target_path) for s in job.mounts.sources)]
+        # The database of the sqlite preset is a source of its own, the files are the others
+        sqlite = settings.sqlite_path
+        database = next((s for s in job.mounts.sources if sqlite and s.target_path == sqlite), None)
+        file_paths = settings.file_paths
+        files = [s for s in job.mounts.sources if file_paths is None or s.target_path in file_paths]
+        paths = [source.local_path for source in files]
+        tags = [job_tag(name), FILES_TAG, *(source_tag(s.local_path, s.target_path) for s in files)]
         excludes = translate_excludes(settings.exclude.value if settings.exclude else (), paths)
+        if database is not None and files:
+            # A copy of the files of a live database isn't a backup of it, and a stale journal next to the restored
+            # database would break it: the stdin backup is the one of the database
+            excludes += [literal_exclude(database.local_path + suffix) for suffix in ("", "-wal", "-shm", "-journal")]
         if settings.is_stdin:
             try:
                 stdin = plan_stdin(
@@ -461,7 +491,7 @@ class JobRunner:
                     job.target.name if job.target else None,
                     settings.stdin_preset.value if settings.stdin_preset else None,
                     settings.stdin_command.value if settings.stdin_command else None,
-                    paths[0] if paths else None,
+                    database.local_path if database else None,
                     settings.stdin_extension.value if settings.stdin_extension else None,
                     job.mounts.helper,
                 )
@@ -480,17 +510,23 @@ class JobRunner:
             try:
                 repo = self._repo(location.name)
                 repo.ensure()
+                outcomes: list[BackupOutcome] = []
                 if stdin is not None:
                     log.info("[%s] backing up from stdin (%s) to %s", name, stdin.kind, location.name)
-                    saved = repo.backup_command(stdin.argv, stdin.filename, stdin.tags, self._docker_env)
-                else:
+                    outcomes.append(repo.backup_command(stdin.argv, stdin.filename, stdin.tags, self._docker_env))
+                if stdin is None or files:
                     helper = job.mounts.helper
-                    saved = repo.backup_paths(
-                        paths, excludes, tags, helper=helper, env=self._docker_env if helper else None
+                    outcomes.append(
+                        repo.backup_paths(
+                            paths, excludes, tags, helper=helper, env=self._docker_env if helper else None
+                        )
                     )
             except ResticError as error:
+                # With two snapshots, the one that was saved stays, but the location counts as failed: its retention
+                # isn't applied, and the next run makes both again
                 progress.done(location, error="interrupted" if self._cancel.is_set() else str(error))
                 continue
+            saved = _combine(outcomes)
             progress.snapshots[location.name] = saved
             if saved.warning:
                 progress.done(location, warning=f"the snapshot is incomplete: {saved.warning}")

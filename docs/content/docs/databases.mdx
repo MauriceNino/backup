@@ -51,11 +51,47 @@ labels:
   directory.
 - `backup.stdin.file-extension` names the file in the snapshot (`/<job>.archive`). Default `bin`.
 
+## A database and files in one container
+
+Many apps keep a SQLite database next to their config and uploads. `backup.paths` backs up those files too, next to the
+dump:
+
+```yaml
+labels:
+  backup.enable: 'true'
+  backup.stdin.preset: sqlite:/data/app.db
+  backup.paths: /data
+```
+
+Each run makes two snapshots: the dump and the files. With `sqlite:`, the database file and its `-wal`, `-shm` and
+`-journal` files are left out of the files, since the dump is the backup of the database. `backup.exclude` leaves out
+more. The retention applies to the dumps and the files separately, so each keeps as many snapshots as it says. The run
+fails if either snapshot can't be made.
+
+When you add `backup.paths` to a container that only had a dump, or a dump to one that only had files, the older
+snapshots age out with the new ones. Dumps from an earlier preset count with the current dumps. File snapshots made
+before this version get a `files` tag on the next run, so they get new snapshot IDs.
+
+<Callout>
+  The dump and the files are read one after the other, not at the same moment. With `sqlite:`, `backup.stop` stops the
+  container for both.
+</Callout>
+
 ## Restoring
 
 ```bash
 docker compose exec backup cli restore shop-db "yesterday 04:00"
 ```
+
+For a container with a dump and files, `restore` restores both, the newest of each at the time you give:
+
+- With `--in-place`, the files go back first, then the dump: `sqlite:` puts the database file back while the container
+  is still stopped, the other presets feed the dump into the container once it runs again.
+- Without it, both are written into the directory (`--to`, default `/restore`), the dump as a file.
+- `--only-files` or `--only-stdin` restores one of them, the way a container with only that backup would. `--path` needs
+  one of them.
+
+A snapshot id restores that snapshot alone. `cli snapshots` shows which is which in its `TYPE` column.
 
 The dump is loaded into the **running** database: what's in the backup replaces what's there, everything else stays.
 `--to /restore` writes the dump to a directory instead. See [Restoring a database](./restore.mdx#a-database).
@@ -69,11 +105,11 @@ The dump is loaded into the **running** database: what's in the backup replaces 
 <Accordion title="Details">
 
 - The container has to be running, except for `sqlite:`.
-- A dump replaces the file backup, so a container can't have both. For an app with a separate database container, dump
-  the database and back up the app's files, like the
+- Without `backup.paths`, a dump replaces the file backup. For an app with a separate database container, dump the
+  database and back up the app's files, like the
   [`nextcloud` example](https://github.com/MauriceNino/backup/tree/main/examples/nextcloud).
-- `backup.paths`, `backup.exclude` and `backup.stop` don't work with a dump, since there are no files and a stopped
-  container can't run a command. `sqlite:` is the exception for `backup.stop`.
+- `backup.exclude` only works together with `backup.paths`. `backup.stop` doesn't work with a dump, since a stopped
+  container can't run a command. `sqlite:` is the exception.
 - The snapshot holds one file: `/<job>.sql` for the SQL presets, the database's own file name for `sqlite:`.
 - `sqlite:` reads the whole database into memory, so the backup needs about as much memory as the database is big.
 

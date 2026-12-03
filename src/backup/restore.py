@@ -177,7 +177,10 @@ def describe_plan(
     will_stop: bool,
     running: bool = False,
     will_start: bool = True,
+    footer: bool = True,
 ) -> list[str]:
+    """What the restore does. Without `footer`, leaves out what happens to the container and the old data, for all but
+    the last of several plans that are restored together."""
     snapshot = plan.snapshot
     when = snapshot.time.astimezone().strftime("%Y-%m-%d %H:%M")
     lines = [f"Restoring snapshot {snapshot.short_id} of {snapshot.job or '?'} ({when}) from {location}:"]
@@ -185,7 +188,7 @@ def describe_plan(
         for part in item.parts:
             where = item.destination if part == "/" else posixpath.join(item.destination, part.lstrip("/"))
             lines.append(f"  {item.shown(part)}  ->  {where}")
-    if plan.in_place:
+    if plan.in_place and footer:
         if will_stop:
             lines.append(
                 f"  stop {container}, and start it again when the data is back"

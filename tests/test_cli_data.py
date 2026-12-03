@@ -109,6 +109,33 @@ SNAPSHOT = SnapshotInfo(
 )
 
 
+def test_a_job_with_a_stdin_backup_and_files_restores_both_or_one_of_them() -> None:
+    def make(id_: str, hour: int, *tags: str) -> SnapshotInfo:
+        return SnapshotInfo(id_ * 64, datetime(2026, 11, 30, hour, tzinfo=UTC), ("job:shop", *tags), (), 1, "local")
+
+    dump, files = make("a", 4, "stdin:sqlite"), make("b", 3, "files")
+    old_files = make("c", 2)  # from before files snapshots were tagged
+    repo = cli_data.Repository("local", load_global_config(ENV).locations["a"].location)
+    snapshots = [old_files, files, dump]
+
+    def parts(spec: str, only: str | None = None, given: list[SnapshotInfo] | None = None) -> list[SnapshotInfo]:
+        restore_parts = cli_data._restore_parts  # pyright: ignore[reportPrivateUsage]
+        return restore_parts(given or snapshots, spec, only, repo, "shop", None)
+
+    # The files first, so a database file restored in place isn't moved aside with the folder around it
+    assert parts("latest") == [files, dump]
+    assert parts("latest", "files") == [files]
+    assert parts("latest", "stdin") == [dump]
+    # An id is that snapshot alone
+    assert parts("aaaa") == [dump]
+    with pytest.raises(CommandFailedError, match="is a sqlite backup, leave out --only-files"):
+        parts("aaaa", "files")
+    with pytest.raises(CommandFailedError, match="has no stdin backups"):
+        parts("latest", "stdin", [files])
+    # Browsing and comparing look at the files
+    assert cli_data._choose(snapshots, "latest", repo, "shop") == files  # pyright: ignore[reportPrivateUsage]
+
+
 def test_rerun_command_mounts_the_data_again_somewhere_writable(tmp_path: Path) -> None:
     ro_volume = Mount("volume", "/sources/up", "", "shop_up", True)
     ro_bind = Mount("bind", "/sources/data", "/srv/my data", None, True)
@@ -164,7 +191,7 @@ class TestRunDataCommand:
 
         code = self.run(
             "restore", config, job="x", snapshot="latest", location="a", path=[], to="/r", in_place=True,
-            yes=False, dry_run=False, no_keep=False, no_stop=False, no_start=False,
+            yes=False, dry_run=False, no_keep=False, no_stop=False, no_start=False, only_files=False, only_stdin=False,
         )  # fmt: skip
 
         assert code == 1
@@ -179,7 +206,7 @@ class TestRunDataCommand:
 
         code = self.run(
             "restore", config, job="shop", snapshot="latest", location="a", path=[], to=None, in_place=True,
-            yes=True, dry_run=False, no_keep=False, no_stop=False, no_start=False,
+            yes=True, dry_run=False, no_keep=False, no_stop=False, no_start=False, only_files=False, only_stdin=False,
         )  # fmt: skip
 
         assert code == 1
@@ -241,6 +268,7 @@ class TestReadOnlyRestore:
         code = TestRunDataCommand().run(
             "restore", load_global_config(ENV), job="shop", snapshot="latest", location="a", path=["/var/www/up"],
             to=None, in_place=True, yes=True, dry_run=dry_run, no_keep=False, no_stop=False, no_start=False,
+            only_files=False, only_stdin=False,
         )  # fmt: skip
         captured = capsys.readouterr()
         return code, captured.out + captured.err
@@ -269,6 +297,67 @@ class TestReadOnlyRestore:
         assert code == 1
         assert "/var/www/up read-only itself" in text
         assert "docker compose run" not in text
+
+
+def test_in_place_restores_the_files_and_then_the_database(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from types import SimpleNamespace
+
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "config.yml").write_text("now")
+    (data / "app.db").write_text("now")
+    (data / "app.db-wal").write_text("now")
+    when = datetime(2026, 11, 30, 4, 0, tzinfo=UTC)
+    files = SnapshotInfo("b" * 64, when, ("job:shop", "files", source_tag(str(data), "/data")), (str(data),), 1, "a")
+    dump = SnapshotInfo(
+        "a" * 64, when, ("job:shop", "stdin:sqlite", source_tag("/app.db", "/data/app.db")), ("/app.db",), 1, "a"
+    )
+    restored: list[str] = []
+
+    def restore(_repo: object, snapshot: str, folder: str, target: str, includes: object, _progress: object) -> int:
+        del includes
+        restored.append(snapshot[0])
+        if snapshot == files.id:
+            (Path(target) / "config.yml").write_text("then")
+        else:
+            (Path(target) / "app.db").write_text("then")
+        assert folder in (str(data), "/")
+        return 1
+
+    monkeypatch.setattr(cli_data.Repository, "snapshots", lambda self, job=None: [files, dump])  # pyright: ignore[reportUnknownLambdaType]
+    monkeypatch.setattr(cli_data.Repository, "node_type", lambda self, s, path: "file" if path == "/app.db" else "dir")  # pyright: ignore[reportUnknownLambdaType]
+    monkeypatch.setattr(cli_data.Repository, "restore", restore)
+    mount = Mount("volume", "/sources/data", "", "shop_data", False)
+    fake = SimpleNamespace(
+        name="shop",
+        target=SimpleNamespace(name="shop-app-1", running=True),
+        problems=(),
+        mounts=SimpleNamespace(
+            sources=(
+                Source("/data", str(data), mount, writable=True),
+                Source("/data/app.db", str(data / "app.db"), mount, writable=True),
+            ),
+            helper=None,
+        ),
+        settings=SimpleNamespace(is_stdin=True, with_files=True),
+    )
+    discovery = Discovery(None, [fake])  # pyright: ignore[reportArgumentType]
+    monkeypatch.setattr(cli_data, "try_discover", lambda _c, _e: discovery)
+
+    code = TestRunDataCommand().run(
+        "restore", load_global_config(ENV), job="shop", snapshot="latest", location="a", path=[], to=None,
+        in_place=True, yes=True, dry_run=False, no_keep=True, no_stop=True, no_start=False,
+        only_files=False, only_stdin=False,
+    )  # fmt: skip
+
+    assert code == 0, capsys.readouterr().err
+    # The files first: restoring their folder clears it, the database file in it too
+    assert restored == ["b", "a"]
+    assert sorted(p.name for p in data.iterdir()) == ["app.db", "config.yml"]
+    assert (data / "config.yml").read_text() == "then"
+    assert (data / "app.db").read_text() == "then"
 
 
 class TestForgetJob:

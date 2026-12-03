@@ -74,7 +74,8 @@ Every restore shows what it's going to do and asks first. `--dry-run` only shows
 docker compose exec backup cli restore shop-db yesterday
 ```
 
-The dump is loaded into the running database. See [Back up databases](./databases.mdx#restoring).
+The dump is loaded into the running database. A container that has a dump and files gets both back, or one of them with
+`--only-files` or `--only-stdin`. See [Back up databases](./databases.mdx#restoring).
 
 ## A container that's gone
 

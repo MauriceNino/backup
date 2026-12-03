@@ -1,7 +1,7 @@
 # Vaultwarden keeps its data in a SQLite database. It is backed up online with SQLite's backup API, so there is no
 # downtime and nothing has to be installed in the container.
-# Only the database is in the dump: attachments, Sends and the keys in /data aren't. Back up a Vaultwarden that uses
-# them with backup.stop (a file backup) instead of backup.stdin.preset.
+# The attachments, Sends and keys next to it in /data are files: backup.paths backs them up in a snapshot of their own,
+# without the database file, which is in the dump.
 name: vault
 
 services:
@@ -12,6 +12,7 @@ services:
     labels:
       backup.enable: 'true'
       backup.stdin.preset: sqlite:/data/db.sqlite3
+      backup.paths: /data
       backup.schedule: '@every 6h'
 
   backup:

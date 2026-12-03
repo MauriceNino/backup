@@ -326,6 +326,8 @@ def render_jobs(
             loc.name + (f" ({loc.own_schedule.value})" if loc.own_schedule else "") for loc in s.locations
         )
         what = s.stdin_preset.value if s.stdin_preset else "stdin" if s.stdin_command else "files"
+        if s.with_files:
+            what += " + files"
         rows.append(
             (
                 job.name,

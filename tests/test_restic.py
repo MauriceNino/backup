@@ -2,6 +2,7 @@ import json
 import shutil
 import subprocess
 import threading
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,7 @@ from backup.config.types import Retention
 from backup.restic import (
     Repository,
     ResticError,
+    _Completed,  # pyright: ignore[reportPrivateUsage]
     copy_conflicts,
     job_tag,
     restic_env,
@@ -18,7 +20,9 @@ from backup.restic import (
     stream_file,
     translate_excludes,
 )
-from backup.snapshots import source_tag, stdin_tag
+from backup.snapshots import SnapshotInfo, source_tag, stdin_tag
+
+NOW = datetime(2026, 11, 30, tzinfo=UTC)
 
 
 class TestTranslateExcludes:
@@ -375,3 +379,54 @@ class TestCommandBackups:
 
         with pytest.raises(ResticError, match="restic dump failed"):
             list(stream_file(repo.location, "0" * 64, "/nope"))
+
+    def test_a_job_with_a_dump_and_files_keeps_each_part_and_tags_old_files(self, tmp_path: Path) -> None:
+        repo = self.repo(tmp_path)
+        data = tmp_path / "data"
+        data.mkdir()
+        (data / "config").write_text("x", encoding="utf-8")
+        dump = ["python3", "-c", "print('dump')"]
+        old_files = [repo.backup_paths([str(data)], [], [job_tag("app")]).snapshot_id for _ in range(2)]
+        old_dump = repo.backup_command(dump, "/app.sql", [job_tag("app"), stdin_tag("postgres")], {}).snapshot_id
+        repo.backup_command(dump, "/app.db", [job_tag("app"), stdin_tag("sqlite")], {})
+        repo.backup_paths([str(data)], [], [job_tag("app"), "files"])
+        repo.backup_paths([str(data)], [], [job_tag("other")])
+
+        repo.forget("app", Retention(last=1), by_part=True)
+
+        left = repo.snapshots("app")
+        assert sorted(s.kind for s in left) == ["files", "sqlite"]
+        assert all(s.id not in (*old_files, old_dump) for s in left)
+        assert len(repo.snapshots("other")) == 1
+
+
+def test_forget_by_part_tags_the_old_files_and_groups_every_dump(monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = Repository("local", Location(repository="/repo", password="pw"))
+    calls: list[tuple[str, ...]] = []
+    snapshots = [
+        SnapshotInfo("old", NOW, ("job:app", "src:/x=/x"), ("/x",), 1, "local"),
+        SnapshotInfo("new", NOW, ("job:app", "files"), ("/x",), 1, "local"),
+        SnapshotInfo("pg", NOW, ("job:app", "stdin:postgres"), ("/app.sql",), 1, "local"),
+        SnapshotInfo("lite", NOW, ("job:app", "stdin:sqlite"), ("/app.db",), 1, "local"),
+    ]
+    monkeypatch.setattr(Repository, "snapshots", lambda self, job=None: snapshots)
+    monkeypatch.setattr(Repository, "_call", lambda self, *args, **kw: calls.append(args) or _Completed(0))
+
+    repo.forget("app", Retention(last=2), by_part=True)
+
+    assert calls == [
+        ("tag", "--add", "files", "--quiet", "old"),
+        (
+            "forget",
+            "--tag",
+            "job:app,stdin:postgres",
+            "--tag",
+            "job:app,stdin:sqlite",
+            "--group-by",
+            "",
+            "--keep-last",
+            "2",
+            "--quiet",
+        ),
+        ("forget", "--tag", "job:app,files", "--group-by", "", "--keep-last", "2", "--quiet"),
+    ]

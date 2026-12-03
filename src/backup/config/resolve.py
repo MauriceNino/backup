@@ -68,14 +68,31 @@ class JobSettings:
         return self.stdin_preset is not None or self.stdin_command is not None
 
     @property
+    def with_files(self) -> bool:
+        """A stdin backup with `backup.paths`: the files are backed up too, in a snapshot of their own."""
+        return self.is_stdin and self.paths is not None
+
+    @property
+    def sqlite_path(self) -> str | None:
+        """The database file of the `sqlite:` preset, in the container."""
+        preset = self.stdin_preset.value if self.stdin_preset else ""
+        return preset.removeprefix("sqlite:") if preset.startswith("sqlite:") else None
+
+    @property
+    def file_paths(self) -> tuple[str, ...] | None:
+        """The container paths of the file backup, None for every mount of the container. Empty without one."""
+        if self.is_stdin:
+            return self.paths.value if self.paths else ()
+        return self.paths.value if self.paths else None
+
+    @property
     def mount_paths(self) -> tuple[str, ...] | None:
         """The container paths that need a matching mount. None means every mount of the container."""
-        if self.stdin_command is not None:
-            return ()
-        if self.stdin_preset is not None:
-            preset = self.stdin_preset.value
-            return (preset.removeprefix("sqlite:"),) if preset.startswith("sqlite:") else ()
-        return self.paths.value if self.paths else None
+        files = self.file_paths
+        if files is None:
+            return None
+        sqlite = self.sqlite_path
+        return (*files, sqlite) if sqlite and sqlite not in files else files
 
 
 def _location_value[T](config: LocationConfig, field: str, value: T | None) -> Value[T] | None:
@@ -183,10 +200,14 @@ def resolve_job(config: GlobalConfig, job: Layer, default_name: Value[str], prob
 
     if preset and command:
         problems.append(f"{preset.source} and {command.source} can't be combined, use one of them")
-    if (preset or command) and (paths or job.get("exclude")):
-        other = paths or job.get("exclude")
-        assert other is not None
-        problems.append(f"{other.source}: a stdin backup replaces the file backup, remove it or the stdin backup")
+    # With backup.paths, a stdin backup and a file backup are made side by side. Without them, the stdin backup is all
+    # there is, which is why an exclude needs the paths.
+    exclude_own = job.get("exclude")
+    if (preset or command) and exclude_own and not paths:
+        problems.append(
+            f"{exclude_own.source}: a stdin backup has no files to exclude. "
+            "Set backup.paths to back up files next to it, or remove the exclude"
+        )
     if restore and not (preset or command):
         problems.append(f"{restore.source}: only makes sense together with backup.stdin.preset or backup.stdin.command")
     if extension and not (preset or command):

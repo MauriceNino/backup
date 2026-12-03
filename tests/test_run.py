@@ -106,8 +106,8 @@ class FakeRepo:
         self.log.events.append(f"copy {self.name} <- {source.name} {job}")
         self._maybe_fail("copy")
 
-    def forget(self, job: str, retention: Retention) -> None:
-        self.log.events.append(f"forget {self.name} {retention}")
+    def forget(self, job: str, retention: Retention, by_part: bool = False) -> None:
+        self.log.events.append(f"forget {self.name} {retention}" + (" by part" if by_part else ""))
         self._maybe_fail("forget")
 
     def prune(self) -> None:
@@ -235,7 +235,7 @@ class TestSingleLocation:
         paths, excludes, tags = log.backups["local"]
         assert paths == ["/sources/uploads"]
         assert excludes == ["*.jar", "!/sources/uploads/plugins/*.jar"]
-        assert tags == ["job:shop-db", "src:/sources/uploads=/var/www/uploads"]
+        assert tags == ["job:shop-db", "files", "src:/sources/uploads=/var/www/uploads"]
         assert outcome.snapshot_id == "snap-local"
         assert log.envs["f1"]["BACKUP_RESULT"] == "success"
         assert log.envs["f1"]["BACKUP_SNAPSHOT_ID"] == "snap-local"
@@ -749,6 +749,53 @@ class TestDumps:
         assert argv[1:] == ["-m", "backup", "_sqlite", "/sources/uploads/app.db"]
         assert filename == "/app.db"
         assert tags == ["job:shop-db", "stdin:sqlite", "src:/app.db=/var/www/uploads/app.db"]
+
+    def test_a_dump_with_files_makes_both_and_keeps_each_on_its_own(self, setup_for: SetupFactory, log: Log) -> None:
+        s = setup_for(
+            {
+                "backup.locations": "local",
+                "backup.stdin.preset": "sqlite:/var/www/uploads/app.db",
+                "backup.paths": "/var/www/uploads",
+                "backup.exclude": "*.log",
+            }
+        )
+
+        outcome = s.run()
+
+        assert outcome.result == "success"
+        assert log.events == [
+            "ensure local",
+            "dump local /app.db",
+            "backup local",
+            "forget local daily=3 by part",
+        ]
+        argv, _, dump_tags, _ = log.dumps["local"]
+        assert argv[1:] == ["-m", "backup", "_sqlite", "/sources/uploads/app.db"]
+        assert dump_tags == ["job:shop-db", "stdin:sqlite", "src:/app.db=/var/www/uploads/app.db"]
+        paths, excludes, tags = log.backups["local"]
+        assert paths == ["/sources/uploads"]
+        # The live database is in the dump, not copied with the files
+        assert excludes == [
+            "*.log",
+            "/sources/uploads/app.db",
+            "/sources/uploads/app.db-wal",
+            "/sources/uploads/app.db-shm",
+            "/sources/uploads/app.db-journal",
+        ]
+        assert tags == ["job:shop-db", "files", "src:/sources/uploads=/var/www/uploads"]
+        # Both snapshots count towards the data added
+        assert outcome.data_added == 2048 + 1024
+
+    def test_a_failing_dump_fails_the_location_even_with_files(self, setup_for: SetupFactory, log: Log) -> None:
+        s = setup_for(
+            {"backup.locations": "local", "backup.stdin.preset": "postgres", "backup.paths": "/var/www/uploads"}
+        )
+        log.failing = {"backup:local"}
+
+        outcome = s.run()
+
+        assert outcome.result == "failure"
+        assert not any(e.startswith("forget") for e in log.events)
 
     def test_a_dump_goes_to_every_direct_location_and_is_copied_to_the_others(
         self, setup_for: SetupFactory, log: Log

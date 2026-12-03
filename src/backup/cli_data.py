@@ -116,11 +116,61 @@ def _snapshots_of(repo: Repository, job_name: str) -> list[SnapshotInfo]:
     return found
 
 
+def _is_id(snapshots: Sequence[SnapshotInfo], spec: str) -> bool:
+    return len(spec) >= 4 and any(s.id.startswith(spec.lower()) for s in snapshots)
+
+
 def _choose(snapshots: Sequence[SnapshotInfo], spec: str, repo: Repository, job_name: str) -> SnapshotInfo:
+    """A job that backs up a stdin backup and files has snapshots of both: `latest` or a time picks among the files.
+    An id picks that snapshot, whichever it is."""
+    if not _is_id(snapshots, spec) and len({s.stdin is None for s in snapshots}) > 1:
+        snapshots = [s for s in snapshots if s.stdin is None]
     try:
         return resolve_snapshot(snapshots, spec, datetime.now().astimezone())
     except SnapshotError as error:
         raise CommandFailedError(f"{job_name} in {repo.name}: {error}") from None
+
+
+def _restore_parts(
+    snapshots: Sequence[SnapshotInfo], spec: str, only: str | None, repo: Repository, job_name: str, job: Job | None
+) -> list[SnapshotInfo]:
+    """What to restore: the files and the stdin backup of a job that has both, the newest of each at `spec`, or one of
+    them with `only` (`files` or `stdin`). An id is that snapshot alone. The files come first."""
+    by_kind = {"files": [s for s in snapshots if s.stdin is None], "stdin": [s for s in snapshots if s.stdin]}
+    flag = f"--only-{only}" if only else ""
+    if _is_id(snapshots, spec):
+        picked = _choose(snapshots, spec, repo, job_name)
+        if only and ("stdin" if picked.stdin else "files") != only:
+            raise CommandFailedError(f"Snapshot {picked.short_id} is a {picked.kind} backup, leave out {flag}.")
+        return [picked]
+    if only:
+        if not by_kind[only]:
+            raise CommandFailedError(f"{job_name} in {repo.name} has no {only} backups, leave out {flag}.")
+        kinds = [only]
+    elif job is not None and job.settings is not None and by_kind["files"] and by_kind["stdin"]:
+        # What the job makes now, so snapshots from before it changed don't come back by surprise
+        settings = job.settings
+        kinds = [
+            k
+            for k, used in (("files", not settings.is_stdin or settings.with_files), ("stdin", settings.is_stdin))
+            if used
+        ]
+    else:
+        kinds = ["files", "stdin"]
+    groups = [by_kind[kind] for kind in kinds if by_kind[kind]] or [list(snapshots)]
+    chosen: list[SnapshotInfo] = []
+    problems: list[str] = []
+    now = datetime.now().astimezone()
+    for group in groups:
+        try:
+            chosen.append(resolve_snapshot(group, spec, now))
+        except SnapshotError as error:
+            problems.append(str(error))
+    if not chosen:
+        raise CommandFailedError(f"{job_name} in {repo.name}: {problems[0]}")
+    for problem in problems:
+        _say("warning", f"Only part of the backup is restored: {problem}")
+    return chosen
 
 
 def cmd_snapshots(config: GlobalConfig, discovery: Discovery, job_name: str | None, location: str | None) -> int:
@@ -141,6 +191,7 @@ def cmd_snapshots(config: GlobalConfig, discovery: Discovery, job_name: str | No
                             snapshot.short_id,
                             _when(snapshot.time),
                             snapshot.job or "-",
+                            snapshot.kind,
                             name,
                             human_size(snapshot.size),
                         ),
@@ -155,10 +206,10 @@ def cmd_snapshots(config: GlobalConfig, discovery: Discovery, job_name: str | No
     from backup.render import table
 
     lines = table(
-        [("ID", "TIME", "JOB", "LOCATION", "SIZE"), *(r for _, r in sorted(rows))],
+        [("ID", "TIME", "JOB", "TYPE", "LOCATION", "SIZE"), *(r for _, r in sorted(rows))],
         style=_style(),
         header=True,
-        columns=((YELLOW,), (), (BOLD,), (CYAN,), (DIM,)),
+        columns=((YELLOW,), (), (BOLD,), (), (CYAN,), (DIM,)),
     )
     _out("\n".join(lines) + "\n")
     return 1 if failed else 0
@@ -395,10 +446,13 @@ class RestoreArguments:
         no_keep: bool,
         no_stop: bool = False,
         no_start: bool = False,
+        only_files: bool = False,
+        only_stdin: bool = False,
     ) -> None:
         self.job, self.snapshot, self.location, self.paths = job, snapshot, location, list(paths)
         self.to, self.in_place, self.yes, self.dry_run, self.no_keep = to, in_place, yes, dry_run, no_keep
         self.no_stop, self.no_start = no_stop, no_start
+        self.only_files, self.only_stdin = only_files, only_stdin
 
 
 def _own_service(discovery: Discovery) -> str:
@@ -459,13 +513,18 @@ def cmd_restore(
     job = discovery.job(args.job)
     name = pick_location(config, job, args.location)
     repo = _repository(config, name, cancel)
-    snapshot = _choose(_snapshots_of(repo, args.job), args.snapshot, repo, args.job)
-    if snapshot.stdin in STREAM_KINDS and args.to is None:
-        return _restore_stdin(config, discovery, args, snapshot, name, job)
+    only = "files" if args.only_files else "stdin" if args.only_stdin else None
+    parts = _restore_parts(_snapshots_of(repo, args.job), args.snapshot, only, repo, args.job, job)
+    if len(parts) > 1 and args.paths:
+        raise CommandFailedError(
+            "--path picks files of one of the snapshots: add --only-files (or --only-stdin for the database file)."
+        )
+    if len(parts) == 1 and parts[0].stdin in STREAM_KINDS and args.to is None:
+        return _restore_stdin(config, discovery, args, parts[0], name, job)
+    # With the files, a dump is fed into the container when everything goes back in place, and otherwise is written
+    # into the directory next to them
+    feed = next((s for s in parts if s.stdin in STREAM_KINDS), None) if args.in_place else None
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-
-    def node_type(folder: str) -> str | None:
-        return repo.node_type(snapshot.id, folder)
 
     current = None
     target_name: str | None = None
@@ -479,50 +538,77 @@ def cmd_restore(
         target_name = job.target.name
         helper = job.mounts.helper
     directory = None if args.in_place else (args.to or DEFAULT_RESTORE_DIRECTORY)
-    try:
-        plan = plan_restore(
-            snapshot,
-            args.paths,
-            stamp=stamp,
-            node_type=node_type,
-            directory=directory,
-            current=current,
-            keep=not args.no_keep,
-            database=snapshot.stdin == "sqlite",
-        )
-    except (RestoreError, ResticError) as error:
-        raise CommandFailedError(str(error)) from None
+    plans: list[RestorePlan] = []
+    for snapshot in parts:
+        if snapshot is feed:
+            continue
+        try:
+            plans.append(
+                plan_restore(
+                    snapshot,
+                    args.paths,
+                    stamp=stamp,
+                    node_type=lambda folder, snapshot_id=snapshot.id: repo.node_type(snapshot_id, folder),
+                    directory=directory,
+                    current=current,
+                    keep=not args.no_keep,
+                    database=snapshot.stdin == "sqlite",
+                )
+            )
+        except (RestoreError, ResticError) as error:
+            raise CommandFailedError(str(error)) from None
 
     running = bool(args.in_place and job and job.target and job.target.running)
     stop = running and not args.no_stop
-    for number, line in enumerate(describe_plan(plan, target_name, name, stop, running, not args.no_start)):
-        _out((_bold(line) if number == 0 else line.replace("  ->  ", _dim("  ->  "))) + "\n")
+    command: str | None = None
+    if feed is not None:
+        command = _stdin_restore_command(discovery, args, job, feed.stdin or "")
+        if not running:
+            raise CommandFailedError(
+                f"{target_name} isn't running, so the {feed.stdin} backup can't be restored into it. "
+                "Start it, or add --only-files."
+            )
+        if stop and args.no_start:
+            raise CommandFailedError(
+                f"--no-start leaves {target_name} stopped, so the {feed.stdin} backup can't be restored into it. "
+                "Add --only-files to restore only the files."
+            )
+    for index, plan in enumerate(plans):
+        last = index == len(plans) - 1
+        lines = describe_plan(plan, target_name, name, stop, running, not args.no_start, footer=last)
+        for number, line in enumerate(lines):
+            _out((_bold(line) if number == 0 else line.replace("  ->  ", _dim("  ->  "))) + "\n")
+    if feed is not None:
+        assert target_name is not None
+        _describe_feed(feed, args.job, name, target_name)
     if args.in_place:
         # Also for a dry run: it should say what the real thing would do, and that includes failing here
-        blocker = _read_only_problem(plan, args, discovery)
-        if blocker:
-            raise CommandFailedError(blocker)
+        for plan in plans:
+            blocker = _read_only_problem(plan, args, discovery)
+            if blocker:
+                raise CommandFailedError(blocker)
     if args.dry_run:
         _say("info", "Dry run, nothing was changed.")
         return 0
 
     if args.in_place:
         what = "DELETED, not kept" if args.no_keep else "moved aside"
-        _confirm(
-            f"This replaces the current data of {target_name} with the snapshot; what is there now is {what}.", args.yes
-        )
+        question = f"This replaces the current data of {target_name} with the snapshot; what is there now is {what}."
+        if feed is not None:
+            question += f" Then the {feed.stdin} backup is fed into its restore command."
+        _confirm(question, args.yes)
     else:
         assert directory is not None
-        overwritten = existing(plan)
+        overwritten = [path for plan in plans for path in existing(plan)]
         if overwritten:
             _confirm("These exist and files in them are overwritten:\n  " + "\n  ".join(overwritten), args.yes)
 
     started = time.monotonic()
-    last = [0.0]
+    last_progress = [0.0]
 
     def progress(fraction: float) -> None:
-        if time.monotonic() - last[0] >= 10:
-            last[0] = time.monotonic()
+        if time.monotonic() - last_progress[0] >= 10:
+            last_progress[0] = time.monotonic()
             sys.stderr.write(detect_output_style(sys.stderr).paint(f"  {fraction * 100:.0f}%", DIM) + "\n")
 
     def restore(snapshot_id: str, folder: str, target: str, includes: Sequence[str]) -> int:
@@ -539,14 +625,22 @@ def cmd_restore(
         }
         return restore_in_helper(restore_plan, helper, helper_env, cancel)
 
-    return _perform(
-        discovery, plan, args, target_name, stop, restore, in_place, started, StoppedStore(config.state_dir.value)
+    _perform(
+        discovery, plans, args, target_name, stop, restore, in_place, started, StoppedStore(config.state_dir.value)
     )
+    if feed is not None:
+        assert command is not None
+        assert target_name is not None
+        try:
+            _feed(config, discovery, name, feed, target_name, command)
+        except CommandFailedError as error:
+            raise CommandFailedError(f"The files are restored, but the {feed.stdin} backup isn't. {error}") from None
+    return 0
 
 
 def _perform(
     discovery: Discovery,
-    plan: RestorePlan,
+    plans: Sequence[RestorePlan],
     args: RestoreArguments,
     container: str | None,
     stop: bool,
@@ -555,20 +649,25 @@ def _perform(
     started: float,
     store: StoppedStore,
 ) -> int:
+    """Restores the plans in their order, in one stop of the container when they go back in place."""
     group: StopGroup | None = None
     key = f"restore-{args.job}"
     touched = False
+    first = plans[0]
+    files = 0
     try:
-        if not plan.in_place:
-            files = restore_to_directory(plan, restore)
+        if not first.in_place:
+            for plan in plans:
+                files += restore_to_directory(plan, restore)
         else:
             if stop:
                 assert discovery.source is not None
                 assert container is not None
                 _say("info", f"Stopping {container}")
                 group = stop_containers(discovery.source, store, key, [container])
-            touched = True
-            files = in_place(plan)
+            for plan in plans:
+                touched = True
+                files += in_place(plan)
             if group is not None and args.no_start:
                 # Left stopped on purpose, so the record mustn't start it again after a restart
                 store.clear(key)
@@ -583,13 +682,13 @@ def _perform(
                 group = None
     except (ResticError, RestoreError, ContainerActionError, StopError, OSError) as error:
         message = f"The restore failed: {error}"
-        if plan.in_place:
+        if first.in_place:
             if not touched:
                 message += "\nNothing was changed."
             else:
                 message += (
                     "\nThe data is only swapped once the restore worked, so it should be as it was. "
-                    f"If something looks wrong, look for files and folders called {KEPT_PREFIX}{plan.stamp}."
+                    f"If something looks wrong, look for files and folders called {KEPT_PREFIX}{first.stamp}."
                 )
             if group is not None and group.names:
                 # Left stopped on purpose, so the record mustn't start it again after a restart
@@ -599,8 +698,8 @@ def _perform(
                 )
         raise CommandFailedError(message) from None
     _say("ok", f"Restored {files} files and folders in {time.monotonic() - started:.0f}s.")
-    if plan.in_place and plan.keep:
-        marker = ".before-restore-" + plan.stamp
+    if first.in_place and first.keep:
+        marker = ".before-restore-" + first.stamp
         _say("info", f"What was there before is in the folders and files called {marker}. Remove them when done.")
     return 0
 
@@ -608,23 +707,8 @@ def _perform(
 STREAM_KINDS = ("mariadb", "mysql", "postgres", "command")
 
 
-def _restore_stdin(
-    config: GlobalConfig,
-    discovery: Discovery,
-    args: "RestoreArguments",
-    snapshot: SnapshotInfo,
-    location: str,
-    job: Job | None,
-) -> int:
-    """Feed a stdin backup back into the container it came from: the restore command runs there and reads it."""
-    kind = snapshot.stdin or ""
-    if args.paths:
-        raise CommandFailedError("--path doesn't apply to this backup, which is restored as a whole.")
-    if args.in_place:
-        raise CommandFailedError(
-            "This backup is restored by feeding it to the restore command of the running container, so leave out "
-            "--in-place. --to DIR writes the file to a directory instead."
-        )
+def _stdin_restore_command(discovery: Discovery, args: "RestoreArguments", job: Job | None, kind: str) -> str:
+    """The command in the container that reads a stdin backup back."""
     if job is None or job.target is None:
         reason = discovery.error or f"there is no job {args.job} on this host"
         raise CommandFailedError(
@@ -637,26 +721,29 @@ def _restore_stdin(
             "This backup was made by a custom command, and there is no backup.stdin.restore to restore it with. "
             "Set it on the container, or use --to DIR to get the file."
         )
-    if not job.target.running:
-        raise CommandFailedError(f"{job.target.name} isn't running, so the backup can't be restored into it.")
-    assert discovery.source is not None
+    return command
+
+
+def _describe_feed(snapshot: SnapshotInfo, job_name: str, location: str, container: str) -> None:
     when = snapshot.time.astimezone().strftime("%Y-%m-%d %H:%M")
     _out(
-        _bold(f"Restoring the {kind} backup of snapshot {snapshot.short_id} of {args.job} ({when}) from {location}:")
+        _bold(
+            f"Restoring the {snapshot.stdin} backup of snapshot {snapshot.short_id} of {job_name} ({when}) "
+            f"from {location}:"
+        )
         + "\n"
     )
-    _out(f"  {snapshot.paths[0]}{_dim('  ->  ')}the restore command in {job.target.name}\n")
-    if args.dry_run:
-        _say("info", "Dry run, nothing was changed.")
-        return 0
-    _confirm(
-        f"This feeds the backup into the restore command of {job.target.name}, which is running. What the backup "
-        "contains is overwritten, anything else stays.",
-        args.yes,
-    )
+    _out(f"  {snapshot.paths[0]}{_dim('  ->  ')}the restore command in {container}\n")
+
+
+def _feed(
+    config: GlobalConfig, discovery: Discovery, location: str, snapshot: SnapshotInfo, container: str, command: str
+) -> None:
+    """Stream the backup into the restore command, which runs in the container."""
+    assert discovery.source is not None
     started = time.monotonic()
     chunks = stream_file(config.locations[location].location, snapshot.id, snapshot.paths[0])
-    result = discovery.source.exec_stdin(job.target.name, ["sh", "-c", command], chunks, user=None)
+    result = discovery.source.exec_stdin(container, ["sh", "-c", command], chunks, user=None)
     output = result.output.strip()
     if output:
         _out(
@@ -667,7 +754,40 @@ def _restore_stdin(
         )
     if not result.ok:
         raise CommandFailedError(f"The restore failed: {result.describe(timedelta(0))}")
-    _say("ok", f"Restored the backup in {time.monotonic() - started:.0f}s.")
+    _say("ok", f"Restored the {snapshot.stdin} backup in {time.monotonic() - started:.0f}s.")
+
+
+def _restore_stdin(
+    config: GlobalConfig,
+    discovery: Discovery,
+    args: "RestoreArguments",
+    snapshot: SnapshotInfo,
+    location: str,
+    job: Job | None,
+) -> int:
+    """Feed a stdin backup back into the container it came from: the restore command runs there and reads it."""
+    if args.paths:
+        raise CommandFailedError("--path doesn't apply to this backup, which is restored as a whole.")
+    if args.in_place:
+        raise CommandFailedError(
+            "This backup is restored by feeding it to the restore command of the running container, so leave out "
+            "--in-place. --to DIR writes the file to a directory instead."
+        )
+    command = _stdin_restore_command(discovery, args, job, snapshot.stdin or "")
+    assert job is not None
+    assert job.target is not None
+    if not job.target.running:
+        raise CommandFailedError(f"{job.target.name} isn't running, so the backup can't be restored into it.")
+    _describe_feed(snapshot, args.job, location, job.target.name)
+    if args.dry_run:
+        _say("info", "Dry run, nothing was changed.")
+        return 0
+    _confirm(
+        f"This feeds the backup into the restore command of {job.target.name}, which is running. What the backup "
+        "contains is overwritten, anything else stays.",
+        args.yes,
+    )
+    _feed(config, discovery, location, snapshot, job.target.name, command)
     return 0
 
 
@@ -693,6 +813,13 @@ def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]")
     restore.add_argument("snapshot", nargs="?", default="latest", metavar="SNAPSHOT", help="an id, latest or a time")
     restore.add_argument("--location", metavar="NAME", help="read from this location instead of the primary one")
     restore.add_argument("--path", action="append", default=[], metavar="PATH", help="only this path of the container")
+    only = restore.add_mutually_exclusive_group()
+    only.add_argument(
+        "--only-files", action="store_true", help="of a job with a stdin backup and files: only the files"
+    )
+    only.add_argument(
+        "--only-stdin", action="store_true", help="of a job with a stdin backup and files: only the stdin backup"
+    )
     where = restore.add_mutually_exclusive_group()
     where.add_argument("--to", metavar="DIR", help=f"restore into this directory (default {DEFAULT_RESTORE_DIRECTORY})")
     where.add_argument(
@@ -769,6 +896,8 @@ def run_data_command(
                     args.no_keep,
                     args.no_stop,
                     args.no_start,
+                    args.only_files,
+                    args.only_stdin,
                 )
                 return cmd_restore(config, discovery, restore_args, cancel, env)
     except CommandFailedError as error:

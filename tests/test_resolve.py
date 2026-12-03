@@ -234,8 +234,8 @@ class TestProblems:
         _, problems = resolve(config, {"backup.stdin.preset": "postgres", "backup.stdin.command": "x"})
         assert "can't be combined" in problems
 
-        _, problems = resolve(config, {"backup.stdin.preset": "postgres", "backup.paths": "/data"})
-        assert "a stdin backup replaces the file backup" in problems
+        _, problems = resolve(config, {"backup.stdin.preset": "postgres", "backup.exclude": "*.tmp"})
+        assert "a stdin backup has no files to exclude" in problems
 
         _, problems = resolve(config, {"backup.stdin.restore": "psql"})
         assert "only makes sense together with backup.stdin.preset" in problems
@@ -247,6 +247,27 @@ class TestProblems:
             config, {"backup.stdin.preset": "sqlite:/data/db.sqlite", "backup.stdin.file-extension": "db"}
         )
         assert "keeps the name of the database file" in problems
+
+    def test_a_dump_with_files(self, make_config: ConfigFactory) -> None:
+        settings, problems = resolve(
+            make_config(),
+            {"backup.stdin.preset": "sqlite:/data/app.db", "backup.paths": "/data,/config", "backup.exclude": "*.log"},
+        )
+
+        assert not problems
+        assert settings is not None
+        assert settings.with_files
+        assert settings.file_paths == ("/data", "/config")
+        assert settings.mount_paths == ("/data", "/config", "/data/app.db")
+
+    def test_a_dump_alone_has_no_files(self, make_config: ConfigFactory) -> None:
+        settings, problems = resolve(make_config(), {"backup.stdin.preset": "sqlite:/data/app.db"})
+
+        assert not problems
+        assert settings is not None
+        assert not settings.with_files
+        assert settings.file_paths == ()
+        assert settings.mount_paths == ("/data/app.db",)
 
     def test_the_file_extension_is_kept(self, make_config: ConfigFactory) -> None:
         settings, problems = resolve(

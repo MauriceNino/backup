@@ -15,7 +15,7 @@ from typing import Any, Protocol, cast
 from backup.config.model import Location
 from backup.config.types import Retention
 from backup.helper import helper_argv
-from backup.snapshots import SnapshotInfo, parse_snapshots
+from backup.snapshots import FILES_TAG, SnapshotInfo, parse_snapshots, stdin_tag
 
 log = logging.getLogger("backup")
 
@@ -85,6 +85,11 @@ def copy_conflicts(source: Location, destination: Location) -> list[str]:
 
     one, other = backend(source), backend(destination)
     return sorted(key for key in one.keys() & other.keys() if one[key] != other[key])
+
+
+def literal_exclude(path: str) -> str:
+    """An exclude pattern that matches exactly this path."""
+    return _GLOB.sub(lambda match: "\\" + match.group(1), path)
 
 
 def translate_excludes(patterns: Sequence[str], roots: Sequence[str]) -> list[str]:
@@ -295,7 +300,7 @@ class Repo(Protocol):
         self, argv: Sequence[str], filename: str, tags: Sequence[str], env: Mapping[str, str]
     ) -> BackupOutcome: ...
     def copy_from(self, source: "Repo", job: str) -> None: ...
-    def forget(self, job: str, retention: Retention) -> None: ...
+    def forget(self, job: str, retention: Retention, by_part: bool = False) -> None: ...
     def prune(self) -> None: ...
     def check(self, read_data_subset: str | None = None) -> None: ...
 
@@ -401,13 +406,35 @@ class Repository:
         if done.code != 0:
             raise ResticError(f"restic copy from {source.name} failed: {_problem(done)}")
 
-    def forget(self, job: str, retention: Retention) -> None:
+    def forget(self, job: str, retention: Retention, by_part: bool = False) -> None:
         """Apply the retention of this job here. The tag limits it to the snapshots of the job, so jobs don't touch each
         other's. All of those are one group: grouping by tags would split a job whose mounts changed (the tags say where
-        the data came from) into groups that each keep their own."""
+        the data came from) into groups that each keep their own.
+
+        A job that makes a stdin backup and one of files applies it `by_part`, so each keeps as many as it says: once to
+        its dumps, of whatever kind (the dumps of a preset it used before age out with the new ones), and once to its
+        files. Snapshots of files from before they were tagged `files` get the tag first, or no part would ever forget
+        them."""
         if retention.is_empty:
             return
-        done = self._call("forget", "--tag", job_tag(job), "--group-by", "", *retention.restic_args(), "--quiet")
+        if not by_part:
+            self._forget([job_tag(job)], retention)
+            return
+        snapshots = self.snapshots(job)
+        untagged = [s.id for s in snapshots if s.stdin is None and FILES_TAG not in s.tags]
+        for start in range(0, len(untagged), 100):
+            done = self._call("tag", "--add", FILES_TAG, "--quiet", *untagged[start : start + 100])
+            if done.code != 0:
+                raise ResticError(f"restic tag failed: {_problem(done)}")
+        kinds = sorted({s.stdin for s in snapshots if s.stdin})
+        if kinds:
+            self._forget([f"{job_tag(job)},{stdin_tag(kind)}" for kind in kinds], retention)
+        self._forget([f"{job_tag(job)},{FILES_TAG}"], retention)
+
+    def _forget(self, filters: Sequence[str], retention: Retention) -> None:
+        """Several filters pick the snapshots that match any of them, and still make one group."""
+        tags = [arg for tag in filters for arg in ("--tag", tag)]
+        done = self._call("forget", *tags, "--group-by", "", *retention.restic_args(), "--quiet")
         if done.code != 0:
             raise ResticError(f"restic forget failed: {_problem(done)}")
 

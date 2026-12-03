@@ -11,6 +11,8 @@ from urllib.parse import quote, unquote
 JOB_PREFIX = "job:"
 SOURCE_PREFIX = "src:"
 STDIN_PREFIX = "stdin:"
+# Marks a snapshot of files. Snapshots from before it was added have no such tag, but no stdin tag either.
+FILES_TAG = "files"
 _SAFE = "/ _.-+@:~"
 
 
@@ -66,6 +68,11 @@ class SnapshotInfo:
     def stdin(self) -> str | None:
         """What kind of stdin backup the snapshot holds, None for a snapshot of files."""
         return next((tag[len(STDIN_PREFIX) :] for tag in self.tags if tag.startswith(STDIN_PREFIX)), None)
+
+    @property
+    def kind(self) -> str:
+        """`files`, or the kind of stdin backup."""
+        return self.stdin or FILES_TAG
 
     @property
     def sources(self) -> tuple[tuple[str, str], ...]:
