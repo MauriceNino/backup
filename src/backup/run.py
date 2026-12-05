@@ -61,6 +61,10 @@ def _combine(outcomes: Sequence[BackupOutcome]) -> BackupOutcome:
     )
 
 
+def _short(outcome: BackupOutcome) -> str:
+    return (outcome.snapshot_id or "?")[:8]
+
+
 def worse(a: Result, b: Result) -> Result:
     return a if _SEVERITY[a] >= _SEVERITY[b] else b
 
@@ -148,6 +152,8 @@ class _Progress:
         self.plan = plan
         self.results: dict[str, LocationOutcome] = {}
         self.snapshots: dict[str, BackupOutcome] = {}
+        # The ids of the snapshots per location as text: `e7690ae4 (sqlite) + 8f80b6dd (files)` when there are two
+        self.snapshot_text: dict[str, str] = {}
         self.hook_errors: list[str] = []
         self.warnings: list[str] = []
 
@@ -426,7 +432,8 @@ class JobRunner:
         finished = datetime.now().astimezone()
         first = next((s for s in progress.snapshots.values()), None)
         saved_id = snapshot_id()
-        details = f", snapshot {saved_id[:8]}" if saved_id else ""
+        text = progress.snapshot_text.get(plan.primary.name) or next(iter(progress.snapshot_text.values()), None)
+        details = f", {'snapshots' if ' + ' in text else 'snapshot'} {text}" if text else ""
         if first and first.data_added is not None:
             details += f", {human_size(first.data_added)} added"
         log.log(
@@ -540,28 +547,24 @@ class JobRunner:
                 continue
             saved = _combine(outcomes)
             progress.snapshots[location.name] = saved
+            if len(outcomes) > 1:
+                # the stdin backup first, then the files
+                kind = stdin.kind if stdin else "stdin"
+                text = f"{_short(outcomes[0])} ({kind}) + {_short(outcomes[-1])} (files)"
+            else:
+                text = _short(outcomes[0])
+            progress.snapshot_text[location.name] = text
             if saved.warning:
                 progress.done(location, warning=f"the snapshot is incomplete: {saved.warning}")
             else:
                 progress.done(location)
-                if len(outcomes) > 1:
-                    # stdin backup first, then the files
-                    ids = f"{(outcomes[0].snapshot_id or '?')[:8]} ({stdin.kind if stdin else 'stdin'}) + "
-                    ids += f"{(outcomes[-1].snapshot_id or '?')[:8]} (files)"
-                    log.debug("[%s] snapshots %s saved to %s", name, ids, location.name, extra={"ok": True})
-                else:
-                    log.debug(
-                        "[%s] snapshot %s saved to %s",
-                        name,
-                        (saved.snapshot_id or "?")[:8],
-                        location.name,
-                        extra={"ok": True},
-                    )
+                log.debug("[%s] snapshot(s) %s saved to %s", name, text, location.name, extra={"ok": True})
 
     # Maintenance
 
-    def maintain(self, kind: Literal["prune", "check"], location: str) -> MaintenanceOutcome:
-        """Prune or check a location. Waits for the running jobs on it, and holds new ones back meanwhile."""
+    def maintain(self, kind: Literal["prune", "check"], location: str, *, quiet: bool = False) -> MaintenanceOutcome:
+        """Prune or check a location. Waits for the running jobs on it, and holds new ones back meanwhile. With `quiet`
+        the result isn't logged, for a caller that shows it itself (only the start is, it can take a while)."""
         config = self._config.locations[location].location
         with self._locks.exclusive(location, self._cancel) as held:
             if not held:
@@ -582,9 +585,9 @@ class JobRunner:
             except ResticError as exc:
                 error = "interrupted" if self._cancel.is_set() else str(exc)
         result: Result = "failure" if error else "success"
-        if error:
+        if error and not quiet:
             log.error("%s of %s failed: %s", kind, location, error)
-        elif not skipped:
+        elif not (error or skipped or quiet):
             log.info("%s of %s finished", kind, location, extra={"ok": True})
         if not skipped:
             self._record_maintenance(kind, location, result, error)

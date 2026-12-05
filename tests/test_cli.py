@@ -313,7 +313,9 @@ def test_check_lists_the_dangling_backups(
         SnapshotInfo("b2", when, ("job:old-app",), ("/x",), 1, "local"),
     ]
     monkeypatch.setattr(cli.Repository, "snapshots", lambda self, job=None: snapshots)
-    monkeypatch.setattr(cli.JobRunner, "maintain", lambda self, kind, name: RunOutcome(name, "success", when, when))
+    monkeypatch.setattr(
+        cli.JobRunner, "maintain", lambda self, kind, name, **_: RunOutcome(name, "success", when, when)
+    )
 
     assert main(["check"], {**ENV, "BACKUP_STATE_DIR": str(tmp_path)}) == 0
 

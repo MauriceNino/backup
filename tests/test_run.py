@@ -1,3 +1,4 @@
+import re
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from datetime import timedelta
@@ -750,7 +751,9 @@ class TestDumps:
         assert filename == "/app.db"
         assert tags == ["job:shop-db", "stdin:sqlite", "src:/app.db=/var/www/uploads/app.db"]
 
-    def test_a_dump_with_files_makes_both_and_keeps_each_on_its_own(self, setup_for: SetupFactory, log: Log) -> None:
+    def test_a_dump_with_files_makes_both_and_keeps_each_on_its_own(
+        self, setup_for: SetupFactory, log: Log, caplog: pytest.LogCaptureFixture
+    ) -> None:
         s = setup_for(
             {
                 "backup.locations": "local",
@@ -760,9 +763,12 @@ class TestDumps:
             }
         )
 
-        outcome = s.run()
+        with caplog.at_level("INFO", logger="backup"):
+            outcome = s.run()
 
         assert outcome.result == "success"
+        finished = next(m for m in (r.getMessage() for r in caplog.records) if "finished" in m)
+        assert re.search(r"snapshots \S+ \(sqlite\) \+ \S+ \(files\)", finished)
         assert log.events == [
             "ensure local",
             "dump local /app.db",

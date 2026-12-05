@@ -378,7 +378,7 @@ def cmd_check(env: Mapping[str, str], location: str | None, repositories: bool =
         signal.signal(signal.SIGTERM, interrupt)
         runner = JobRunner(config, store, in_container=_no_docker, cancel=cancel)
         for name in [location] if location else list(config.locations):
-            outcome = runner.maintain("check", name)
+            outcome = runner.maintain("check", name, quiet=True)
             if outcome.result == "success":
                 _out(style.mark("ok", f"{name}: ok") + "\n")
             else:
