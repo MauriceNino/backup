@@ -1,5 +1,6 @@
 """Docker API JSON to the neutral `Target`."""
 
+import posixpath
 import re
 from collections.abc import Mapping
 from typing import Any, cast
@@ -10,7 +11,19 @@ COMPOSE_PROJECT = "com.docker.compose.project"
 COMPOSE_SERVICE = "com.docker.compose.service"
 
 
-def _mounts(raw: object) -> tuple[Mount, ...]:
+def _subpaths(host_config: object) -> dict[str, str]:
+    """The volume subpaths by destination. Only what the container was created with has them."""
+    mounts = cast("Mapping[str, Any]", host_config or {}).get("Mounts")
+    found: dict[str, str] = {}
+    for item in cast("list[Mapping[str, Any]]", mounts or []):
+        options = cast("Mapping[str, Any]", item.get("VolumeOptions") or {})
+        subpath = str(options.get("Subpath") or "")
+        if subpath:
+            found[posixpath.normpath(str(item["Target"]))] = posixpath.normpath(subpath).strip("/")
+    return found
+
+
+def _mounts(raw: object, subpaths: Mapping[str, str] | None = None) -> tuple[Mount, ...]:
     """Volumes and bind mounts. tmpfs and other kinds hold nothing to back up."""
     mounts: list[Mount] = []
     for item in cast("list[Mapping[str, Any]]", raw or []):
@@ -24,6 +37,7 @@ def _mounts(raw: object) -> tuple[Mount, ...]:
                 source=str(item.get("Source") or "") if kind == "bind" else "",
                 name=str(item["Name"]) if kind == "volume" else None,
                 read_only=not item.get("RW", True),
+                subpath=(subpaths or {}).get(str(item["Destination"]), ""),
             )
         )
     return tuple(sorted(mounts, key=lambda m: m.destination))
@@ -39,14 +53,14 @@ def target_from_inspect(data: Mapping[str, Any]) -> Target:
         name=str(data["Name"]).lstrip("/"),
         labels=labels,
         running=bool(state.get("Running")),
-        mounts=_mounts(data.get("Mounts")),
+        mounts=_mounts(data.get("Mounts"), _subpaths(data.get("HostConfig"))),
         project=labels.get(COMPOSE_PROJECT),
         service=labels.get(COMPOSE_SERVICE),
     )
 
 
 def target_from_summary(data: Mapping[str, Any]) -> Target:
-    """From an entry of `GET /containers/json`, which has the labels and mounts too."""
+    """From an entry of `GET /containers/json`, which has the labels and mounts too, but no volume subpaths."""
     labels = cast("dict[str, str]", data.get("Labels") or {})
     names = cast("list[str]", data.get("Names") or [])
     return Target(

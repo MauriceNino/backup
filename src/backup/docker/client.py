@@ -28,6 +28,7 @@ import struct
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, BinaryIO, cast
@@ -85,7 +86,16 @@ class DockerSource:
             )
         except DockerException as error:
             raise DockerUnavailableError(_explain(error)) from error
-        return [target_from_summary(s) for s in summaries]
+        targets: list[Target] = []
+        for target in map(target_from_summary, summaries):
+            if any(mount.kind == "volume" for mount in target.mounts):
+                # Only inspecting a container tells the subpath of its volumes
+                inspected = self.find(target.id)
+                if inspected is None:
+                    continue
+                target = replace(target, mounts=inspected.mounts)
+            targets.append(target)
+        return targets
 
     def find(self, name_or_id: str) -> Target | None:
         try:

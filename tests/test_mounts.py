@@ -6,6 +6,25 @@ def volume(name: str, destination: str, *, ro: bool = False) -> Mount:
     return Mount("volume", destination, "", name, ro)
 
 
+def test_a_subpath_is_found_inside_the_whole_volume() -> None:
+    target = [Mount("volume", "/app", "", "data", False, "sites/web")]
+
+    plan = plan_mounts(target, [volume("data", "/sources/data")], ["/app/uploads"])
+
+    assert plan.problems == ()
+    assert plan.sources[0].local_path == "/sources/data/sites/web/uploads"
+
+
+def test_another_folder_of_the_volume_is_not_the_data() -> None:
+    target = [Mount("volume", "/app", "", "data", False, "web")]
+    own = [Mount("volume", "/sources/db", "", "data", True, "db")]
+
+    plan = plan_mounts(target, own, None)
+
+    assert plan.sources == ()
+    assert "which the backup container doesn't mount" in plan.problems[0]
+
+
 def bind(source: str, destination: str, *, ro: bool = False) -> Mount:
     return Mount("bind", destination, source, None, ro)
 

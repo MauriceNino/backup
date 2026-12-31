@@ -59,7 +59,11 @@ def _find_local(target_mount: Mount, own: Sequence[Mount]) -> tuple[Mount, str] 
         if target_mount.kind == "volume":
             if mount.kind != "volume" or mount.name != target_mount.name:
                 continue
-            rank, local = (0, not mount.read_only), mount.destination
+            # Either side may mount only a folder of the volume (a subpath)
+            inside = _within("/" + target_mount.subpath, "/" + mount.subpath)
+            if inside is None:
+                continue
+            rank, local = (0, not mount.read_only), posixpath.normpath(posixpath.join(mount.destination, inside))
         else:
             if mount.kind != "bind":
                 continue
@@ -85,7 +89,7 @@ def suggest_mount(target_mount: Mount) -> str:
 def _same_data(a: Mount, b: Mount) -> bool:
     if a.kind != b.kind:
         return False
-    return a.name == b.name if a.kind == "volume" else a.source == b.source
+    return (a.name, a.subpath) == (b.name, b.subpath) if a.kind == "volume" else a.source == b.source
 
 
 def _clashes(target_mounts: Sequence[Mount], own_mounts: Sequence[Mount]) -> list[str]:

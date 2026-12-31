@@ -14,6 +14,8 @@ class Mount:
     # The volume name for a volume
     name: str | None
     read_only: bool
+    # The folder of the volume that is mounted, when it isn't all of it
+    subpath: str = ""
 
 
 @dataclass(frozen=True)
