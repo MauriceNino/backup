@@ -40,6 +40,8 @@ def describe_plan(
         for part in item.parts:
             where = item.destination if part == "/" else posixpath.join(item.destination, part.lstrip("/"))
             lines.append(f"  {item.shown(part)}  ->  {where}")
+    for path, why in plan.left:
+        lines.append(f"  {path} is left as it is, as {why}")
     if plan.in_place and footer:
         if will_stop:
             lines.append(
@@ -51,10 +53,10 @@ def describe_plan(
             lines.append(f"  {container} keeps running while the data is replaced")
         elif container:
             lines.append(f"  {container} isn't running")
-        lines.append(
-            "  what is there now is "
-            + (f"moved aside, to {KEPT_PREFIX}{plan.stamp} next to or inside it" if plan.keep else "DELETED")
-        )
+        if not plan.keep:
+            lines.append("  what is there now is DELETED")
+        else:
+            lines.append(f"  what is there now is moved aside, to {KEPT_PREFIX}{plan.stamp} next to or inside it")
     return lines
 
 
@@ -70,11 +72,11 @@ def existing(plan: RestorePlan) -> list[str]:
 
 
 def restore_to_directory(plan: RestorePlan, restore: RestoreFunction) -> int:
-    """`restore(snapshot id, folder, target, includes)` is restic's restore. Returns the number of files."""
+    """`restore` is restic's restore. Returns the number of files."""
     total = 0
     for item in plan.items:
         os.makedirs(item.destination, exist_ok=True)
-        total += restore(plan.snapshot.id, item.folder, item.destination, item.includes)
+        total += restore(plan.snapshot.id, item.folder, item.destination, item.includes, ())
     return total
 
 
@@ -92,6 +94,7 @@ def plan_to_json(plan: RestorePlan) -> str:
                     "parts": list(item.parts),
                     "destination": item.destination,
                     "database": item.database,
+                    "mounted": list(item.mounted),
                 }
                 for item in plan.items
             ],
@@ -111,6 +114,7 @@ def plan_from_json(text: str) -> RestorePlan:
             str(item["destination"]),
             None,
             bool(item["database"]),
+            tuple(str(path) for path in item["mounted"]),
         )
         for item in data["items"]
     )
@@ -118,9 +122,9 @@ def plan_from_json(text: str) -> RestorePlan:
 
 
 def restore_in_helper(plan: RestorePlan, helper: str, env: Mapping[str, str], cancel: threading.Event) -> int:
-    """`swap.restore_in_place`, run in a helper container that has the (writable) mounts of the container `helper`. The
-    destinations of the plan are paths of that container, which is where the helper sees them. `env` is the environment
-    of the process that starts the helper: the credentials of the repository, and how to reach Docker."""
+    """`swap.restore_in_place`, run in a helper container that has the (writable) mounts of the container `helper`.
+    The destinations of the plan are paths of that container, which is where the helper sees them. `env` is the
+    environment of the process that starts the helper: the credentials of the repository, and how to reach Docker."""
     argv = [
         *helper_argv(helper, forward_env=True, writable=True),
         sys.executable,

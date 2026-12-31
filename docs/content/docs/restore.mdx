@@ -123,6 +123,11 @@ Or start your old Compose file on the new host, and restore in place once the co
 - `--no-stop` restores while the container keeps running, and so doesn't start it afterwards. `--no-start` stops the
   container as usual, but leaves it stopped afterwards, for example to look at the data first.
 - With several folders, they are restored one after the other. If one fails, the earlier ones are already replaced.
+- A mount inside another one (`/app` and `/app/uploads`) is restored by itself, on its own disk, and keeps its own
+  `.before-restore-<time>` folder. This also works when only the outer one is backed up (`backup.paths` names `/app`),
+  as long as the data is read in a helper container. Otherwise, or when the inner mount is read-only or the snapshot has
+  nothing of it, it's left as it is, and the restore says so before it asks.
+- A single file mounted inside another mount is left as it is too. To get it back, restore into a directory with `--to`.
 - If something fails after the container was stopped, it stays stopped, since starting an app on half-restored data is
   worse.
 - `backup.stop.with` services aren't stopped for a restore.

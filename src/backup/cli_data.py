@@ -20,11 +20,12 @@ from backup.formatting import human_size
 from backup.jobs import Job
 from backup.logs import BOLD, CYAN, DIM, GREEN, MAGENTA, RED, YELLOW, Style, detect_output_style
 from backup.restic import Repository, ResticError, restic_env, run_raw, stream_file
-from backup.restore.plan import KEPT_PREFIX, RestoreError, RestorePlan, not_writable, plan_restore
+from backup.restore.plan import KEPT_PREFIX, RestoreError, RestoreFunction, RestorePlan, not_writable, plan_restore
 from backup.restore.run import describe_plan, existing, restore_in_helper, restore_to_directory
 from backup.restore.swap import restore_in_place
 from backup.snapshots import SnapshotError, SnapshotInfo, resolve_snapshot
 from backup.stdin import restore_shell
+from backup.targets import Mount
 
 DEFAULT_RESTORE_DIRECTORY = "/restore"
 
@@ -518,6 +519,7 @@ def cmd_restore(
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
 
     current = None
+    mounts: tuple[Mount, ...] = ()
     target_name: str | None = None
     helper: str | None = None
     if args.in_place:
@@ -526,6 +528,7 @@ def cmd_restore(
             where = discovery.error or reason or f"there is no job {args.job} on this host"
             raise CommandFailedError(f"Can't restore in place: {where}. Restore into a directory with --to instead.")
         current = {source.target_path: source for source in job.mounts.sources}
+        mounts = job.target.mounts
         target_name = job.target.name
         helper = job.mounts.helper
     directory = None if args.in_place else (args.to or DEFAULT_RESTORE_DIRECTORY)
@@ -544,6 +547,9 @@ def cmd_restore(
                     current=current,
                     keep=not args.no_keep,
                     database=snapshot.stdin == "sqlite",
+                    mounts=mounts,
+                    helper=helper is not None,
+                    has_content=lambda folder, snapshot_id=snapshot.id: repo.has_content(snapshot_id, folder),
                 )
             )
         except (RestoreError, ResticError) as error:
@@ -602,8 +608,8 @@ def cmd_restore(
             last_progress[0] = time.monotonic()
             sys.stderr.write(detect_output_style(sys.stderr).paint(f"  {fraction * 100:.0f}%", DIM) + "\n")
 
-    def restore(snapshot_id: str, folder: str, target: str, includes: Sequence[str]) -> int:
-        return repo.restore(snapshot_id, folder, target, includes, progress)
+    def restore(snapshot_id: str, folder: str, target: str, includes: Sequence[str], excludes: Sequence[str]) -> int:
+        return repo.restore(snapshot_id, folder, target, includes, progress, excludes)
 
     def in_place(restore_plan: RestorePlan) -> int:
         if helper is None:
@@ -635,7 +641,7 @@ def _perform(
     args: RestoreArguments,
     container: str | None,
     stop: bool,
-    restore: Callable[[str, str, str, Sequence[str]], int],
+    restore: RestoreFunction,
     in_place: Callable[[RestorePlan], int],
     started: float,
     store: StoppedStore,

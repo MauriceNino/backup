@@ -1,13 +1,18 @@
 """Doing an in-place restore that `plan` planned: restoring into a staging folder and swapping it with the live data.
-This runs in the backup container or in a helper container, wherever the data is mounted."""
+This runs in the backup container or in a helper container, wherever the data is mounted.
+
+A mount point can't be renamed or deleted. So the folders that lead to a mount inside another one stay where they are,
+and only their content is replaced.
+"""
 
 import os
+import posixpath
 import shutil
+from collections.abc import Sequence
 
-from backup.restore.plan import KEPT_PREFIX, RestoreError, RestoreFunction, RestoreItem, RestorePlan
+from backup.restore.plan import KEPT_PREFIX, RestoreError, RestoreFunction, RestoreItem, RestorePlan, escape_glob
 
 STAGING_PREFIX = ".restore-"
-
 DATABASE_COMPANIONS = ("-wal", "-shm", "-journal")
 
 
@@ -18,23 +23,56 @@ def _discard(path: str) -> None:
         os.unlink(path)
 
 
+def _move_aside(path: str, kept: str | None) -> None:
+    """Move to `kept`, or delete when there is nothing to keep it in."""
+    if kept is None:
+        _discard(path)
+    else:
+        os.makedirs(os.path.dirname(kept), exist_ok=True)
+        os.rename(path, kept)
+
+
+def _check_mount_parents(new: str, mounted: Sequence[str], shown: str) -> None:
+    """The folders that lead to a mount stay, so the snapshot can't have something else in their place."""
+    for mount in mounted:
+        path = new
+        for name in mount.strip("/").split("/")[:-1]:
+            path = os.path.join(path, name)
+            if os.path.lexists(path) and (os.path.islink(path) or not os.path.isdir(path)):
+                raise RestoreError(f"{shown}{mount} is a mount, but the snapshot has a file or link on the way to it")
+
+
+def _swap_folder(live: str, new: str, kept: str | None, mounted: Sequence[str], skip: str = "") -> None:
+    """Replace the content of `live` with that of `new`. Mount points (`mounted`, paths below `live`) can't be moved,
+    and a folder that leads to one would take the mount with it, so those folders stay and only their content is
+    replaced."""
+    below: dict[str, list[str]] = {}
+    for mount in mounted:
+        name, _, rest = mount.strip("/").partition("/")
+        below.setdefault(name, []).append(rest)
+    for name in [name for name in os.listdir(live) if name != skip]:
+        if name not in below:
+            _move_aside(os.path.join(live, name), None if kept is None else os.path.join(kept, name))
+    for name, rest in below.items():
+        if "" not in rest and os.path.isdir(os.path.join(live, name)):
+            _swap_folder(
+                os.path.join(live, name),
+                os.path.join(new, name),
+                None if kept is None else os.path.join(kept, name),
+                rest,
+            )
+    for name in os.listdir(new) if os.path.isdir(new) else ():
+        if name not in below:
+            os.rename(os.path.join(new, name), os.path.join(live, name))
+
+
 def _swap_whole(item: RestoreItem, staging: str, plan: RestorePlan) -> None:
     """All of the folder is replaced: what is there goes aside (into a folder inside it, as the folder itself may be
     a mount point), and what was restored takes its place."""
     destination = item.destination
-    staging_name = os.path.basename(staging)
-    kept = os.path.join(destination, f"{KEPT_PREFIX}{plan.stamp}")
-    old = [name for name in os.listdir(destination) if name != staging_name]
-    if plan.keep and old:
-        os.makedirs(kept)
-    for name in old:
-        path = os.path.join(destination, name)
-        if plan.keep:
-            os.rename(path, os.path.join(kept, name))
-        else:
-            _discard(path)
-    for name in os.listdir(staging):
-        os.rename(os.path.join(staging, name), os.path.join(destination, name))
+    kept = os.path.join(destination, f"{KEPT_PREFIX}{plan.stamp}") if plan.keep else None
+    _check_mount_parents(staging, item.mounted, item.target_path)
+    _swap_folder(destination, staging, kept, item.mounted, skip=os.path.basename(staging))
 
 
 def _swap_part(item: RestoreItem, part: str, staging: str, plan: RestorePlan) -> None:
@@ -43,11 +81,13 @@ def _swap_part(item: RestoreItem, part: str, staging: str, plan: RestorePlan) ->
     new = os.path.join(staging, relative)
     if not os.path.lexists(new):
         raise RestoreError(f"{item.shown(part)} isn't in snapshot {plan.snapshot.short_id}")
+    if mounted := item.mounted_in(part):
+        _check_mount_parents(new, mounted, item.shown(part))
+        os.makedirs(live, exist_ok=True)
+        _swap_folder(live, new, f"{live}{KEPT_PREFIX}{plan.stamp}" if plan.keep else None, mounted)
+        return
     if os.path.lexists(live):
-        if plan.keep:
-            os.rename(live, f"{live}{KEPT_PREFIX}{plan.stamp}")
-        else:
-            _discard(live)
+        _move_aside(live, f"{live}{KEPT_PREFIX}{plan.stamp}" if plan.keep else None)
     if item.database:
         # The write-ahead log and the shared memory of the old database don't fit the restored file
         for suffix in DATABASE_COMPANIONS:
@@ -61,6 +101,24 @@ def _swap_part(item: RestoreItem, part: str, staging: str, plan: RestorePlan) ->
     os.rename(new, live)
 
 
+def _restore_staging(item: RestoreItem, snapshot: str, staging: str, restore: RestoreFunction) -> int:
+    """Restore an item into its staging folder, without the data of the mounts inside it. restic can't combine includes
+    and excludes, so a part with a mount in it is restored by itself."""
+    if item.whole:
+        return restore(snapshot, item.folder, staging, (), tuple(escape_glob(path) for path in item.mounted))
+    total = 0
+    plain = tuple(escape_glob(part) for part in item.parts if not item.mounted_in(part))
+    if plain:
+        total += restore(snapshot, item.folder, staging, plain, ())
+    for part in item.parts:
+        if mounted := item.mounted_in(part):
+            target = os.path.join(staging, part.lstrip("/"))
+            os.makedirs(target, exist_ok=True)
+            folder = posixpath.join(item.folder, part.lstrip("/"))
+            total += restore(snapshot, folder, target, (), tuple(escape_glob(path) for path in mounted))
+    return total
+
+
 def restore_in_place(plan: RestorePlan, restore: RestoreFunction) -> int:
     """For each folder: restore into a staging folder next to the live data (the same file system, so the swap is a
     rename), and only when that worked move what is there aside and the restored data in. A restore that fails halfway
@@ -71,7 +129,7 @@ def restore_in_place(plan: RestorePlan, restore: RestoreFunction) -> int:
         staging = os.path.join(item.destination, f"{STAGING_PREFIX}{plan.stamp}")
         os.makedirs(staging)
         try:
-            total += restore(plan.snapshot.id, item.folder, staging, item.includes)
+            total += _restore_staging(item, plan.snapshot.id, staging, restore)
             if item.whole:
                 _swap_whole(item, staging, plan)
             else:

@@ -1,6 +1,6 @@
 import os
 import shutil
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -8,7 +8,7 @@ import pytest
 
 from backup.mounts import Source
 from backup.restore.plan import RestoreError, RestorePlan, escape_glob, not_writable, plan_restore, select_parts
-from backup.restore.run import describe_plan, existing, restore_to_directory
+from backup.restore.run import describe_plan, existing, plan_from_json, plan_to_json, restore_to_directory
 from backup.restore.swap import restore_in_place
 from backup.snapshots import SnapshotInfo, source_tag
 from backup.targets import Mount
@@ -172,7 +172,10 @@ class FakeRestic:
         self.calls: list[tuple[str, str, Sequence[str]]] = []
         self.fail = False
 
-    def __call__(self, snapshot: str, folder: str, target: str, includes: Sequence[str]) -> int:
+    def __call__(
+        self, snapshot: str, folder: str, target: str, includes: Sequence[str], excludes: Sequence[str]
+    ) -> int:
+        assert not (includes and excludes), "restic can't combine them"
         self.calls.append((folder, target, includes))
         if self.fail:
             raise RuntimeError("boom")
@@ -183,6 +186,8 @@ class FakeRestic:
             if includes and not any(
                 relative == i or relative.startswith(i + "/") or i.startswith(relative + "/") for i in includes
             ):
+                continue
+            if any(relative == e or relative.startswith(e + "/") for e in excludes):
                 continue
             destination = Path(target) / relative.lstrip("/")
             if path.is_dir():
@@ -361,3 +366,207 @@ class TestDatabaseFile:
         ]
         assert (live / "db.sqlite3").read_text() == "restored"
         assert (live / "db.sqlite3.before-restore-S").read_text() == "db.sqlite3"
+
+
+def mounted_at(path: str, *, read_only: bool = False) -> Mount:
+    return Mount("volume", path, "", path.replace("/", "_"), read_only)
+
+
+def snapshot_of(*sources: tuple[str, str]) -> SnapshotInfo:
+    """A snapshot of sources given as (path in the container, folder in the snapshot)."""
+    tags = ("job:shop", *(source_tag(local, target) for target, local in sources))
+    return SnapshotInfo("a" * 64, SNAPSHOT.time, tags, tuple(local for _, local in sources), 1, "local")
+
+
+class TestNestedMounts:
+    """`/app` with `/app/var/uploads` mounted inside it. The snapshot of the outer one has the inner data too."""
+
+    APP = snapshot_of(("/app", "/s/app"), ("/app/var/uploads", "/s/up"))
+    MOUNTS = (mounted_at("/app"), mounted_at("/app/var/uploads"))
+
+    def setup(self, tmp_path: Path) -> tuple[Path, Path, Path]:
+        repo = tmp_path / "repo"
+        live = tmp_path / "live"
+        for root, age in ((repo / "s/app", "old"), (live / "app", "new")):
+            (root / "var/uploads").mkdir(parents=True)
+            (root / "code").write_text(age)
+            (root / "var/log").write_text(age)
+            (root / "var/uploads/u").write_text(f"{age} shadow")
+        for root, age in ((repo / "s/up", "old"), (live / "up", "new")):
+            root.mkdir(parents=True)
+            (root / "u").write_text(age)
+        return repo, live / "app", live / "up"
+
+    def plan(
+        self,
+        app: Path,
+        up: Path,
+        paths: Sequence[str] = (),
+        *,
+        keep: bool = True,
+        own_source: bool = True,
+    ) -> RestorePlan:
+        current = {
+            "/app": source(app.parent, "app", "/app"),
+            "/app/var/uploads": source(up.parent, "up", "/app/var/uploads"),
+        }
+        snapshot = self.APP
+        if not own_source:
+            snapshot = snapshot_of(("/app", "/s/app"))
+        plan = plan_restore(snapshot, paths, stamp="S", node_type=dirs, current=current, keep=keep, mounts=self.MOUNTS)
+        # As it goes to a helper container
+        return plan_from_json(plan_to_json(plan))
+
+    @staticmethod
+    def tree(root: Path) -> dict[str, str]:
+        return {str(p.relative_to(root)): p.read_text() for p in sorted(root.rglob("*")) if p.is_file()}
+
+    @pytest.fixture(autouse=True)
+    def mount_point(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Like the kernel: neither the mount point nor a folder above it may be moved or deleted."""
+        busy = str(tmp_path / "live/app/var/uploads")
+
+        def guard(real: Callable[..., None]) -> Callable[..., None]:
+            def call(path: str | Path, *args: str, **kwargs: bool) -> None:
+                path = str(path)
+                if busy == path or busy.startswith(f"{path}/") or path.startswith(f"{busy}/"):
+                    raise OSError(16, "Resource busy", path)
+                real(path, *args, **kwargs)
+
+            return call
+
+        monkeypatch.setattr(os, "rename", guard(os.rename))
+        monkeypatch.setattr(shutil, "rmtree", guard(shutil.rmtree))
+
+    def test_each_mount_gets_its_own_data_and_keeps_its_own_old_data(self, tmp_path: Path) -> None:
+        repo, app, up = self.setup(tmp_path)
+
+        restore_in_place(self.plan(app, up), FakeRestic(repo))
+
+        assert self.tree(app) == {
+            ".before-restore-S/code": "new",
+            ".before-restore-S/var/log": "new",
+            "code": "old",
+            "var/log": "old",
+            "var/uploads/u": "new shadow",
+        }
+        assert self.tree(up) == {".before-restore-S/u": "new", "u": "old"}
+
+    @pytest.mark.parametrize("paths", [[], ["/app/var", "/app/code"]])
+    def test_the_data_of_the_inner_mount_never_lands_on_the_outer_disk(self, tmp_path: Path, paths: list[str]) -> None:
+        repo, app, up = self.setup(tmp_path)
+        restic = FakeRestic(repo)
+        staged: list[Path] = []
+
+        def restore(snapshot: str, folder: str, target: str, includes: Sequence[str], excludes: Sequence[str]) -> int:
+            count = restic(snapshot, folder, target, includes, excludes)
+            if Path(target).is_relative_to(app):
+                staged.extend(path for path in Path(target).rglob("*") if path.is_file())
+            return count
+
+        restore_in_place(self.plan(app, up, paths), restore)
+
+        assert staged
+        assert not [path for path in staged if "uploads" in path.parts]
+
+    def test_no_keep(self, tmp_path: Path) -> None:
+        repo, app, up = self.setup(tmp_path)
+
+        restore_in_place(self.plan(app, up, keep=False), FakeRestic(repo))
+
+        assert self.tree(app) == {"code": "old", "var/log": "old", "var/uploads/u": "new shadow"}
+        assert self.tree(up) == {"u": "old"}
+
+    def test_a_folder_that_holds_a_mount(self, tmp_path: Path) -> None:
+        repo, app, up = self.setup(tmp_path)
+
+        restore_in_place(self.plan(app, up, ["/app/var", "/app/code"]), FakeRestic(repo))
+
+        assert self.tree(app) == {
+            "code": "old",
+            "code.before-restore-S": "new",
+            "var.before-restore-S/log": "new",
+            "var/log": "old",
+            "var/uploads/u": "new shadow",
+        }
+        assert self.tree(up) == {".before-restore-S/u": "new", "u": "old"}
+
+    def test_a_path_in_the_inner_mount_leaves_the_outer_one_alone(self, tmp_path: Path) -> None:
+        _, app, up = self.setup(tmp_path)
+
+        plan = self.plan(app, up, ["/app/var/uploads/u"])
+
+        assert [(i.target_path, i.parts) for i in plan.items] == [("/app/var/uploads", ("/u",))]
+
+    def test_a_mount_that_is_not_backed_up_on_its_own_is_left(self, tmp_path: Path) -> None:
+        repo, app, up = self.setup(tmp_path)
+        plan = plan_restore(
+            snapshot_of(("/app", "/s/app")),
+            [],
+            stamp="S",
+            node_type=dirs,
+            current={"/app": source(app.parent, "app", "/app")},
+            mounts=self.MOUNTS,
+        )
+
+        assert plan.left == (("/app/var/uploads", "it isn't backed up on its own"),)
+        assert "/app/var/uploads is left as it is" in "\n".join(describe_plan(plan, None, "l", False))
+        restore_in_place(plan, FakeRestic(repo))
+        assert self.tree(up) == {"u": "new"}
+        with pytest.raises(RestoreError, match="--to"):
+            self.plan(app, up, ["/app/var/uploads"], own_source=False)
+
+    def test_a_file_where_the_way_to_the_mount_is_changes_nothing(self, tmp_path: Path) -> None:
+        repo, app, up = self.setup(tmp_path)
+        shutil.rmtree(repo / "s/app/var")
+        (repo / "s/app/var").write_text("file")
+        before = self.tree(app)
+
+        with pytest.raises(RestoreError, match="is a mount"):
+            restore_in_place(self.plan(app, up, ["/app"]), FakeRestic(repo))
+
+        assert self.tree(app) == before
+
+    def test_with_a_helper_a_mount_that_is_not_backed_up_on_its_own_gets_its_data(self, tmp_path: Path) -> None:
+        repo, app, _ = self.setup(tmp_path)
+        inner = app / "var/uploads"
+        (repo / "s/app/var/uploads/u").write_text("old inner")
+
+        def plan(paths: Sequence[str], *, content: bool = True, read_only: bool = False) -> RestorePlan:
+            return plan_restore(
+                snapshot_of(("/app", "/s/app")),
+                paths,
+                stamp="S",
+                node_type=dirs,
+                current={"/app": source(app.parent, "app", "/app")},
+                mounts=(mounted_at("/app"), mounted_at("/app/var/uploads", read_only=read_only)),
+                helper=True,
+                has_content=lambda _folder: content,
+            )
+
+        whole = plan([])
+        assert whole.left == ()
+        assert [(i.target_path, i.folder, i.destination) for i in whole.items] == [
+            ("/app", "/s/app", str(app)),
+            ("/app/var/uploads", "/s/app/var/uploads", "/app/var/uploads"),
+        ]
+        assert [(i.target_path, i.parts) for i in plan(["/app/var/uploads/u"]).items] == [("/app/var/uploads", ("/u",))]
+        assert plan([], content=False).left == (("/app/var/uploads", "the snapshot has nothing of it"),)
+        assert plan([], read_only=True).left == (("/app/var/uploads", "it is read-only"),)
+        assert inner.is_dir()
+
+    def test_a_single_file_mounted_inside_is_left(self, tmp_path: Path) -> None:
+        app = tmp_path / "app"
+        current = {"/app": source(tmp_path, "app", "/app"), "/app/c.yml": source(tmp_path, "c.yml", "/app/c.yml")}
+
+        plan = plan_restore(
+            snapshot_of(("/app", "/s/app"), ("/app/c.yml", "/s/c.yml")),
+            [],
+            stamp="S",
+            node_type=lambda folder: "file" if folder.endswith(".yml") else "dir",
+            current=current,
+            mounts=(mounted_at("/app"), mounted_at("/app/c.yml")),
+        )
+
+        assert [(i.destination, i.mounted) for i in plan.items] == [(str(app), ("/c.yml",))]
+        assert plan.left == (("/app/c.yml", "it is a single file"),)

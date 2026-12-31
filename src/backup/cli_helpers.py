@@ -117,8 +117,8 @@ def run_apply_restore(plan: str) -> int:
             sys.stderr.write(f"  {fraction * 100:.0f}%\n")
             sys.stderr.flush()
 
-    def restore(snapshot: str, folder: str, target: str, includes: Sequence[str]) -> int:
-        return restic_restore(os.environ, None, snapshot, folder, target, includes, progress)
+    def restore(snapshot: str, folder: str, target: str, includes: Sequence[str], excludes: Sequence[str]) -> int:
+        return restic_restore(os.environ, None, snapshot, folder, target, includes, progress, excludes)
 
     try:
         files = restore_in_place(plan_from_json(plan), restore)

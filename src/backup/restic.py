@@ -495,6 +495,16 @@ class Repository:
                     found = str(message.get("type"))
         return found
 
+    def has_content(self, snapshot: str, folder: str) -> bool:
+        """Whether a folder of a snapshot has anything in it."""
+        # All of the output is read, as in `node_type`
+        found = False
+        for line in _stream(["ls", snapshot, "--json", "--", folder], self._env):
+            for message in _messages([line]):
+                if message.get("struct_type") == "node" and str(message.get("path", "")).startswith(folder + "/"):
+                    found = True
+        return found
+
     def ls(self, snapshot: str, subfolder: str, path: str = "/") -> Iterator[dict[str, Any]]:
         """Everything below `path` in a folder of a snapshot, as restic's nodes (paths relative to the folder)."""
         args = ["ls", f"{snapshot}:{subfolder}", "--json", "--recursive", "--", path]
@@ -515,10 +525,11 @@ class Repository:
         target: str,
         includes: Sequence[str] = (),
         on_progress: Callable[[float], None] | None = None,
+        excludes: Sequence[str] = (),
     ) -> int:
-        """Restore a folder of a snapshot (or parts of it, `includes` are relative to it) into `target`. Returns the
-        number of files and folders restored."""
-        return restic_restore(self._env, self._cancel, snapshot, subfolder, target, includes, on_progress)
+        """Restore a folder of a snapshot (or parts of it, `includes` and `excludes` are relative to it) into
+        `target`. Returns the number of files and folders restored."""
+        return restic_restore(self._env, self._cancel, snapshot, subfolder, target, includes, on_progress, excludes)
 
 
 def restic_restore(
@@ -529,6 +540,7 @@ def restic_restore(
     target: str,
     includes: Sequence[str] = (),
     on_progress: Callable[[float], None] | None = None,
+    excludes: Sequence[str] = (),
 ) -> int:
     """`restic restore` with this environment. Returns the number of files and folders restored."""
 
@@ -540,6 +552,8 @@ def restic_restore(
     args = ["restore", f"{snapshot}:{subfolder}", "--target", target, "--json"]
     for include in includes:
         args.append(f"--include={include}")
+    for exclude in excludes:
+        args.append(f"--exclude={exclude}")
     done = _run(args, env, cancel, on_status=status)
     if done.code != 0:
         raise ResticError(f"restic restore failed: {_problem(done)}")

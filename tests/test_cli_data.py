@@ -257,7 +257,7 @@ class TestReadOnlyRestore:
         monkeypatch.setattr(cli_data.Repository, "node_type", lambda self, snapshot, path: "dir")  # pyright: ignore[reportUnknownLambdaType]
         fake = SimpleNamespace(
             name="shop",
-            target=SimpleNamespace(name="shop-app-1", running=True),
+            target=SimpleNamespace(name="shop-app-1", running=True, mounts=()),
             problems=(),
             mounts=SimpleNamespace(sources=(source,), helper=None),
             settings=object(),
@@ -316,7 +316,7 @@ def test_in_place_restores_the_files_and_then_the_database(
     )
     restored: list[str] = []
 
-    def restore(_repo: object, snapshot: str, folder: str, target: str, includes: object, _progress: object) -> int:
+    def restore(_repo: object, snapshot: str, folder: str, target: str, includes: object, *_: object) -> int:
         del includes
         restored.append(snapshot[0])
         if snapshot == files.id:
@@ -332,7 +332,7 @@ def test_in_place_restores_the_files_and_then_the_database(
     mount = Mount("volume", "/sources/data", "", "shop_data", False)
     fake = SimpleNamespace(
         name="shop",
-        target=SimpleNamespace(name="shop-app-1", running=True),
+        target=SimpleNamespace(name="shop-app-1", running=True, mounts=()),
         problems=(),
         mounts=SimpleNamespace(
             sources=(

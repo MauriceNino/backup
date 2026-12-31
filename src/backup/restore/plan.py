@@ -3,21 +3,26 @@
 Snapshots hold the data as the backup container saw it (`/sources/uploads/...`), and say in their tags which path of the
 container that was (`/var/www/uploads`). A restore works folder by folder: each source is restored from
 `snapshot:folder` into the matching place, so the result has the paths of the container.
+
+A container can have a mount inside another one (`/app` and `/app/uploads`). In place, each of them is restored on its
+own file system, so the outer one leaves the inner one out.
 """
 
 import posixpath
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from backup.mounts import Source
 from backup.snapshots import SnapshotInfo
+from backup.targets import Mount
 
 KEPT_PREFIX = ".before-restore-"
 
 _GLOB = re.compile(r"([*?\[\]\\])")
 
-RestoreFunction = Callable[[str, str, str, Sequence[str]], int]
+# (snapshot id, folder, target, includes, excludes)
+RestoreFunction = Callable[[str, str, str, Sequence[str], Sequence[str]], int]
 
 
 class RestoreError(Exception):
@@ -45,6 +50,8 @@ class RestoreItem:
     source: Source | None = None
     # A SQLite database: the files next to it (the write-ahead log) belong to the old one and have to go
     database: bool = False
+    # Mounts inside the folder, as paths below it: they aren't part of this restore and are left where they are
+    mounted: tuple[str, ...] = ()
 
     @property
     def whole(self) -> bool:
@@ -53,6 +60,10 @@ class RestoreItem:
     @property
     def includes(self) -> tuple[str, ...]:
         return () if self.whole else tuple(escape_glob(part) for part in self.parts)
+
+    def mounted_in(self, part: str) -> tuple[str, ...]:
+        """The mounts inside a part, as paths below that part."""
+        return tuple(inside for path in self.mounted if (inside := _below(path, part)) not in (None, "/"))
 
     def shown(self, part: str) -> str:
         return self.target_path if part == "/" else posixpath.join(self.target_path, part.lstrip("/"))
@@ -65,6 +76,8 @@ class RestorePlan:
     in_place: bool
     stamp: str
     keep: bool = True
+    # Mounts whose data was asked for, but that no item restores: their container path and why
+    left: tuple[tuple[str, str], ...] = ()
 
 
 def _normal(path: str) -> str:
@@ -103,6 +116,151 @@ def select_parts(sources: Sequence[tuple[str, str]], paths: Sequence[str]) -> di
     return {target: ["/"] if "/" in parts else sorted(set(parts)) for target, parts in chosen.items()}
 
 
+def _inside(folder: str, mounts: Sequence[str]) -> tuple[str, ...]:
+    """The mounts inside a folder of the container, as paths below it. Only the outermost ones count."""
+    below = sorted(inside for mount in mounts if (inside := _below(mount, folder)) not in (None, "/"))
+    return tuple(path for path in below if not any(_below(path, other) not in (None, "/") for other in below))
+
+
+def _contains(folder: str, path: str) -> bool:
+    """Whether `path` is inside `folder`, and not the folder itself."""
+    return _below(path, folder) not in (None, "/")
+
+
+def _missing(snapshot: SnapshotInfo, folder: str) -> RestoreError:
+    return RestoreError(f"{folder} isn't in snapshot {snapshot.short_id}, which has: {', '.join(snapshot.paths)}")
+
+
+def _as_part(target: str, folder: str, parts: Sequence[str]) -> tuple[str, str, Sequence[str]]:
+    """A single file is restored from its folder, as a part of it."""
+    return posixpath.dirname(target), posixpath.dirname(folder), ("/" + posixpath.basename(target),)
+
+
+def _split_at_mounts(parts: Sequence[str], mounted: Sequence[str]) -> tuple[list[str], dict[str, set[str]]]:
+    """Split what is asked of a folder into the parts that are its own, and what each mount inside it is asked for."""
+    own: list[str] = []
+    of_mounts: dict[str, set[str]] = {}
+    for part in parts:
+        holding = next((mount for mount in mounted if _below(part, mount) is not None), None)
+        if holding is not None:
+            of_mounts.setdefault(holding, set()).add(_below(part, holding) or "/")
+            continue
+        own.append(part)
+        for mount in mounted:
+            if _below(mount, part) is not None:
+                of_mounts.setdefault(mount, set()).add("/")
+    return own, of_mounts
+
+
+@dataclass
+class _InPlacePlanner:
+    """Plans the items of an in-place restore. A mount inside another one gets an item of its own."""
+
+    snapshot: SnapshotInfo
+    current: Mapping[str, Source]
+    mounts: Mapping[str, Mount]
+    node_type: Callable[[str], str | None]
+    has_content: Callable[[str], bool]
+    helper: bool
+    stamp: str
+    keep: bool
+    database: bool
+    # The folder of each source in the snapshot, by container path
+    local_of: dict[str, str] = field(init=False)
+    # What is still to plan, by container path: the parts and the folder in the snapshot
+    pending: dict[str, tuple[Sequence[str], str]] = field(
+        init=False, default_factory=dict[str, tuple[Sequence[str], str]]
+    )
+    selected: tuple[str, ...] = field(init=False, default=())
+    left: dict[str, str] = field(init=False, default_factory=dict[str, str])
+
+    def __post_init__(self) -> None:
+        self.local_of = dict(self.snapshot.sources)
+
+    def plan(self, selected: Mapping[str, Sequence[str]]) -> tuple[list[RestoreItem], dict[str, str]]:
+        """The items, and the mounts that are left as they are, with why."""
+        self.pending = {target: (parts, self.local_of[target]) for target, parts in selected.items()}
+        self.selected = tuple(selected)
+        items: list[RestoreItem] = []
+        while self.pending:
+            # Outer before inner, so all that is asked of a mount is known when it is its turn
+            target = next(t for t in self.pending if not any(_contains(other, t) for other in self.pending))
+            parts, folder = self.pending.pop(target)
+            if item := self._item(target, parts, folder):
+                items.append(item)
+        return items, self.left
+
+    def _item(self, target: str, parts: Sequence[str], folder: str) -> RestoreItem | None:
+        # A mount that isn't a source of the snapshot, found inside one that is
+        extra = target not in self.local_of
+        kind = self.node_type(folder)
+        if extra and (kind is None or (kind == "dir" and not self.has_content(folder))):
+            self.left[target] = "the snapshot has nothing of it"
+            return None
+        if kind is None:
+            raise _missing(self.snapshot, folder)
+        source = Source(target, target, self.mounts[target], writable=True) if extra else self.current.get(target)
+        if source is None:
+            raise RestoreError(
+                f"{target} isn't mounted in the container any more, so it can't be restored in place. "
+                "Restore it into a directory with --to instead"
+            )
+        if kind != "dir":
+            return self._file_item(target, folder, source)
+
+        # For a mount that isn't a source, the sources inside it are restored by their own items
+        mounted = _inside(target, [*self.mounts, *(self.selected if extra else ())])
+        own, of_mounts = _split_at_mounts(parts, mounted)
+        for below, asked in of_mounts.items():
+            self._hand_down(posixpath.join(target, below.lstrip("/")), asked, posixpath.join(folder, below.lstrip("/")))
+        if not own:
+            return None
+        return RestoreItem(target, folder, tuple(own), source.local_path, source, self.database, mounted)
+
+    def _hand_down(self, path: str, asked: set[str], folder: str) -> None:
+        """What an outer folder leaves to a mount inside it: plan it, or note why it is left."""
+        # A source of its own is restored by itself, and what isn't a mount belongs to one further out
+        if path in self.local_of or path not in self.mounts:
+            return
+        if not self.helper:
+            self.left[path] = "it isn't backed up on its own"
+        elif self.mounts[path].read_only:
+            self.left[path] = "it is read-only"
+        else:
+            wanted = {*self.pending.get(path, ((), ""))[0], *asked}
+            self.pending[path] = (["/"] if "/" in wanted else sorted(wanted), folder)
+
+    def _file_item(self, target: str, folder: str, source: Source) -> RestoreItem | None:
+        if target in self.mounts and any(_contains(path, target) for path in self.mounts):
+            # A file mounted inside another mount can't be replaced
+            self.left[target] = "it is a single file"
+            return None
+        target_folder, folder, parts = _as_part(target, folder, ())
+        destination = posixpath.dirname(source.local_path)
+        return RestoreItem(target_folder, folder, tuple(parts), destination, source, self.database)
+
+
+def _directory_items(
+    snapshot: SnapshotInfo,
+    selected: Mapping[str, Sequence[str]],
+    directory: str,
+    node_type: Callable[[str], str | None],
+    database: bool,
+) -> list[RestoreItem]:
+    local_of = dict(snapshot.sources)
+    items: list[RestoreItem] = []
+    for target, parts in selected.items():
+        folder = local_of[target]
+        kind = node_type(folder)
+        if kind is None:
+            raise _missing(snapshot, folder)
+        if kind != "dir":
+            target, folder, parts = _as_part(target, folder, parts)
+        destination = posixpath.join(directory, target.lstrip("/"))
+        items.append(RestoreItem(target, folder, tuple(parts), destination, database=database))
+    return items
+
+
 def plan_restore(
     snapshot: SnapshotInfo,
     paths: Sequence[str],
@@ -113,41 +271,29 @@ def plan_restore(
     current: Mapping[str, Source] | None = None,
     keep: bool = True,
     database: bool = False,
+    mounts: Sequence[Mount] = (),
+    helper: bool = False,
+    has_content: Callable[[str], bool] = lambda _folder: True,
 ) -> RestorePlan:
     """With `directory`, restore into it. With `current` (the sources of the container as the backup container sees
-    them now, by container path), restore in place."""
+    them now, by container path), restore in place.
+
+    `mounts` are the mounts of the container. With `helper`, a helper container reads and writes them, so a mount inside
+    another one that isn't backed up on its own can be restored from the data of the outer one."""
     if (directory is None) == (current is None):
         raise ValueError("a restore goes either into a directory or in place")
-    sources = snapshot.sources
-    local_of = dict(sources)
-    selected = select_parts(sources, paths)
-    items: list[RestoreItem] = []
-    for target, parts in selected.items():
-        folder = local_of[target]
-        kind = node_type(folder)
-        if kind is None:
-            raise RestoreError(
-                f"{folder} isn't in snapshot {snapshot.short_id}, which has: {', '.join(snapshot.paths)}"
-            )
-        target_folder = target
-        if kind != "dir":
-            # A single file is restored from its folder, as a part of it
-            target_folder, parts = posixpath.dirname(target), ("/" + posixpath.basename(target),)
-            folder = posixpath.dirname(folder)
-        source: Source | None = None
-        if current is None:
-            assert directory is not None
-            destination = posixpath.join(directory, target_folder.lstrip("/"))
-        else:
-            source = current.get(target)
-            if source is None:
-                raise RestoreError(
-                    f"{target} isn't mounted in the container any more, so it can't be restored in place. "
-                    "Restore it into a directory with --to instead"
-                )
-            destination = source.local_path if kind == "dir" else posixpath.dirname(source.local_path)
-        items.append(RestoreItem(target_folder, folder, tuple(parts), destination, source, database))
-    return RestorePlan(snapshot, tuple(items), current is not None, stamp, keep)
+    selected = select_parts(snapshot.sources, paths)
+    if current is None:
+        assert directory is not None
+        items = _directory_items(snapshot, selected, directory, node_type, database)
+        return RestorePlan(snapshot, tuple(items), False, stamp, keep)
+    by_path = {mount.destination: mount for mount in mounts}
+    planner = _InPlacePlanner(snapshot, current, by_path, node_type, has_content, helper, stamp, keep, database)
+    items, left = planner.plan(selected)
+    if not items:
+        reasons = ", ".join(f"{path} ({why})" for path, why in sorted(left.items()))
+        raise RestoreError(f"Nothing can be restored in place: {reasons}. Restore into a directory with --to instead")
+    return RestorePlan(snapshot, tuple(items), True, stamp, keep, tuple(sorted(left.items())))
 
 
 def not_writable(plan: RestorePlan) -> list[Source]:
