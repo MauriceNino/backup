@@ -95,6 +95,7 @@ def plan_to_json(plan: RestorePlan) -> str:
     return json.dumps(
         {
             "snapshot": plan.snapshot.id,
+            "tags": list(plan.snapshot.tags),
             "stamp": plan.stamp,
             "keep": plan.keep,
             "items": [
@@ -118,7 +119,8 @@ def plan_to_json(plan: RestorePlan) -> str:
 def plan_from_json(text: str) -> RestorePlan:
     """The plan `plan_to_json` made, in place and without the details of the snapshot that only the caller needs."""
     data = json.loads(text)
-    snapshot = SnapshotInfo(str(data["snapshot"]), datetime.now().astimezone(), (), (), None, "")
+    tags = tuple(str(tag) for tag in data["tags"])
+    snapshot = SnapshotInfo(str(data["snapshot"]), datetime.now().astimezone(), tags, (), None, "")
     items = tuple(
         RestoreItem(
             str(item["target_path"]),

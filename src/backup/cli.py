@@ -479,6 +479,8 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None
             return cli_helpers.run_exec(args.container, args.user, args.argv, env)
         case "_sqlite":
             return cli_helpers.run_sqlite(args.path)
+        case "_owner":
+            return cli_helpers.run_owner(args.path)
         case "_helper":
             return cli_helpers.run_helper(
                 args.container, args.argv, forward_env=args.forward_env, writable=args.writable, env=env

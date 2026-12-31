@@ -26,6 +26,7 @@ def test_every_job_is_valid(stack: Stack) -> None:
         "bkint-files",
         "bkint-clash",
         "bkint-nested",
+        "bkint-sqlite",
         "bkint-pg",
     ):
         assert job in result.stdout
@@ -216,6 +217,40 @@ def test_a_folder_gets_its_owner_back_on_a_new_host(stack: Stack) -> None:
         "1000:1000:750",
         "1000:1000:755",
     ]
+
+
+def test_a_sqlite_database_can_be_written_by_the_app_after_a_restore(stack: Stack) -> None:
+    write = (
+        "import sqlite3; c = sqlite3.connect('/data/app.db'); c.execute('create table if not exists t (n)'); "
+        "c.execute('insert into t values (1)'); c.commit(); print(c.execute('select count(*) from t').fetchone()[0])"
+    )
+
+    def app_writes() -> str:
+        return stack.compose("exec", "-T", "-u", "1000:1000", "sqlite", "python", "-c", write).stdout.strip()
+
+    stack.exec("sqlite", "chown 1000:1000 /data && chmod 750 /data")
+    assert app_writes() == "1"
+    stack.exec("sqlite", "chmod 600 /data/app.db")
+    assert finished(stack.backup("run", "bkint-sqlite"), "bkint-sqlite", "success")
+
+    # Over the database that is there
+    assert app_writes() == "2"
+    stack.backup("restore", "bkint-sqlite", "--in-place", "--yes", "--only-stdin")
+    assert _owners(stack, "sqlite", "/data /data/app.db") == ["1000:1000:750", "1000:1000:600"]
+    assert app_writes() == "2"
+
+    # Into the empty folder of a new host
+    stack.exec("sqlite", "rm -rf /data/* /data/.b* && chown 0:0 /data && chmod 755 /data")
+    stack.backup("restore", "bkint-sqlite", "--in-place", "--yes", "--only-stdin")
+    assert _owners(stack, "sqlite", "/data /data/app.db") == ["1000:1000:750", "1000:1000:600"]
+    assert app_writes() == "2"
+
+    # Together with the files, over what is there and into an empty folder
+    for before in ("true", "rm -rf /data/* /data/.b* && chown 0:0 /data && chmod 755 /data"):
+        stack.exec("sqlite", before)
+        stack.backup("restore", "bkint-sqlite", "--in-place", "--yes")
+        assert _owners(stack, "sqlite", "/data /data/app.db") == ["1000:1000:750", "1000:1000:600"]
+        assert app_writes() == "2"
 
 
 def _owners(stack: Stack, service: str, paths: str) -> list[str]:

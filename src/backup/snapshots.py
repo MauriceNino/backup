@@ -8,9 +8,13 @@ from datetime import datetime, time, timedelta
 from typing import Any, cast
 from urllib.parse import quote, unquote
 
+from backup.ownership import Ownership
+
 JOB_PREFIX = "job:"
 SOURCE_PREFIX = "src:"
 STDIN_PREFIX = "stdin:"
+OWNER_PREFIX = "owner:"
+FOLDER_OWNER_PREFIX = "folder-owner:"
 # Marks a snapshot of files. Snapshots from before it was added have no such tag, but no stdin tag either.
 FILES_TAG = "files"
 _SAFE = "/ _.-+@:~"
@@ -35,6 +39,11 @@ def source_tag(local_path: str, target_path: str) -> str:
 def stdin_tag(kind: str) -> str:
     """Marks a snapshot that holds a stdin backup (`mariadb`, `mysql`, `postgres`, `sqlite` or `command`)."""
     return f"{STDIN_PREFIX}{kind}"
+
+
+def owner_tags(database: Ownership, folder: Ownership) -> tuple[str, str]:
+    """Who a SQLite database and the folder around it belong to. The dump of it doesn't have that."""
+    return f"{OWNER_PREFIX}{database}", f"{FOLDER_OWNER_PREFIX}{folder}"
 
 
 def parse_source_tag(tag: str) -> tuple[str, str] | None:
@@ -73,6 +82,19 @@ class SnapshotInfo:
     def kind(self) -> str:
         """`files`, or the kind of stdin backup."""
         return self.stdin or FILES_TAG
+
+    @property
+    def owner(self) -> Ownership | None:
+        """Of the SQLite database it holds. Snapshots from before it was recorded don't have it."""
+        return self._ownership(OWNER_PREFIX)
+
+    @property
+    def folder_owner(self) -> Ownership | None:
+        """Of the folder the SQLite database was in."""
+        return self._ownership(FOLDER_OWNER_PREFIX)
+
+    def _ownership(self, prefix: str) -> Ownership | None:
+        return next((Ownership.parse(tag[len(prefix) :]) for tag in self.tags if tag.startswith(prefix)), None)
 
     @property
     def sources(self) -> tuple[tuple[str, str], ...]:

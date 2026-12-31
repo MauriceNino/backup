@@ -7,14 +7,21 @@ a snapshot is made at all. The command restic runs is `backup _exec`, our own he
 The presets (`mariadb`, `mysql`, `postgres`, `sqlite:<path>`) are ready-made commands for databases.
 """
 
+import logging
+import os
 import posixpath
+import subprocess
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from backup.errors import ConfigError
 from backup.helper import helper_argv
+from backup.ownership import Ownership
 from backup.restic import job_tag
-from backup.snapshots import source_tag, stdin_tag
+from backup.snapshots import owner_tags, source_tag, stdin_tag
+
+log = logging.getLogger("backup")
 
 SQL_PRESETS = ("mariadb", "mysql", "postgres")
 
@@ -102,6 +109,29 @@ def plan_stdin(
         raise ConfigError("a database preset runs in the container, which isn't there")
     filename = f"/{job}.{extension or PRESET_EXTENSIONS[kind]}"
     return StdinPlan(kind, exec_argv(container, _DUMP[kind]), filename, (*tags, stdin_tag(kind)))
+
+
+def database_owner_tags(database: str, helper: str | None, env: Mapping[str, str]) -> tuple[str, ...]:
+    """The tags that say who a SQLite database belongs to, for a restore on a new host. `database` is where the backup
+    container sees it, or a helper container with the mounts of `helper`. Not knowing it doesn't stop the backup."""
+    try:
+        if helper is None:
+            return owner_tags(Ownership.of(database), Ownership.of(os.path.dirname(database)))
+        argv = [*helper_argv(helper), sys.executable, "-m", "backup", "_owner", database]
+        own = {key: os.environ[key] for key in ("PATH", "HOME") if key in os.environ}
+        done = subprocess.run(  # noqa: S603
+            argv, env={**own, **env}, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=False
+        )
+        problem = done.stderr.strip() or f"exit code {done.returncode}"
+        owners = [owner for text in done.stdout.split() if (owner := Ownership.parse(text))]
+        if done.returncode == 0 and len(owners) == 2:
+            return owner_tags(owners[0], owners[1])
+    except OSError as error:
+        problem = str(error.strerror)
+    except subprocess.TimeoutExpired:
+        problem = "no answer within 60s"
+    log.warning("The owner of the database isn't recorded in its snapshot: %s", problem)
+    return ()
 
 
 def restore_shell(kind: str, custom: str | None) -> str | None:

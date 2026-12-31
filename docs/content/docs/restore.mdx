@@ -131,6 +131,9 @@ Or start your old Compose file on the new host, and restore in place once the co
   inside another mount, and in `/state/before-restore/` otherwise.
 - Files and folders get the owner and mode they had in the snapshot, also the folder that is restored itself. With
   `--path`, only what is restored and the folders that have to be made for it, those that are there stay as they are.
+- A `sqlite:` database gets the owner and mode of the database it replaces. If there is none, like on a new host, it
+  gets the recorded ones, and so does the folder around it if that is empty. Snapshots from before they were recorded
+  don't have them: the database then gets the owner of the folder, so you may have to `chown` both.
 - If something fails after the container was stopped, it stays stopped, since starting an app on half-restored data is
   worse.
 - `backup.stop.with` services aren't stopped for a restore.

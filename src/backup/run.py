@@ -14,7 +14,7 @@ import os
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Literal
 
@@ -40,7 +40,7 @@ from backup.restic import (
 )
 from backup.snapshots import FILES_TAG, source_tag
 from backup.state import PartState, StateStore
-from backup.stdin import StdinPlan, plan_stdin
+from backup.stdin import StdinPlan, database_owner_tags, plan_stdin
 
 log = logging.getLogger("backup")
 
@@ -519,6 +519,9 @@ class JobRunner:
                 for location in plan.direct:
                     progress.done(location, error=str(error))
                 return
+            if database is not None and plan.direct and not self._cancel.is_set():
+                owner = database_owner_tags(database.local_path, job.mounts.helper, self._docker_env)
+                stdin = replace(stdin, tags=(*stdin.tags, *owner))
         for location in plan.direct:
             if self._cancel.is_set():
                 progress.done(location, error="interrupted")

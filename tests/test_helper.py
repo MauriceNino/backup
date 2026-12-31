@@ -210,4 +210,4 @@ def test_the_plan_for_the_helper_holds_no_secrets() -> None:
     snapshot = SnapshotInfo("a" * 64, datetime(2026, 11, 30, tzinfo=UTC), (), (), None, "local")
     plan = RestorePlan(snapshot, (RestoreItem("/d", "/d", ("/",), "/d"),), True, "s")
 
-    assert set(json.loads(plan_to_json(plan))) == {"snapshot", "stamp", "keep", "items"}
+    assert set(json.loads(plan_to_json(plan))) == {"snapshot", "tags", "stamp", "keep", "items"}

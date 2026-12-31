@@ -4,6 +4,9 @@ from pathlib import Path
 import pytest
 
 from backup.ownership import Ownership
+from backup.snapshots import owner_tags
+from backup.stdin import database_owner_tags
+from tests.test_restore import SNAPSHOT
 
 
 def test_the_mode_of_restic_is_the_one_of_go() -> None:
@@ -31,3 +34,25 @@ def test_the_mode_is_applied_without_the_right_to_change_the_owner(
     Ownership(1, 1, 0o700).apply(str(tmp_path))
 
     assert Ownership.of(str(tmp_path)) == Ownership(os.getuid(), tmp_path.stat().st_gid, 0o700)
+
+
+def test_the_owner_of_a_database_is_recorded(tmp_path: Path) -> None:
+    database = tmp_path / "app.db"
+    database.write_text("x")
+    database.chmod(0o600)
+    tmp_path.chmod(0o750)
+
+    tags = database_owner_tags(str(database), None, {})
+
+    assert tags == owner_tags(Ownership.of(str(database)), Ownership.of(str(tmp_path)))
+    snapshot = SNAPSHOT.__class__("a", SNAPSHOT.time, tags, (), None, "l")
+    assert snapshot.owner is not None
+    assert snapshot.owner.mode == 0o600
+    assert snapshot.folder_owner is not None
+    assert snapshot.folder_owner.mode == 0o750
+    assert SNAPSHOT.owner is None
+
+
+def test_an_unknown_owner_is_a_warning_and_no_tag(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    assert database_owner_tags(str(tmp_path / "nope"), None, {}) == ()
+    assert "isn't recorded" in caplog.text

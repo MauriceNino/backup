@@ -15,6 +15,7 @@ from urllib.parse import quote
 
 from backup.docker.client import DockerSource, DockerUnavailableError
 from backup.helper import HELPER_DATA, decode_payload, encode_payload, forwarded_env
+from backup.ownership import Ownership
 from backup.restic import ResticError, restic_restore
 from backup.restore.plan import RestoreError
 from backup.restore.run import RESTORE_ERROR, plan_from_json
@@ -30,6 +31,8 @@ def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]")
     run.add_argument("argv", nargs=argparse.REMAINDER)
     database = commands.add_parser("_sqlite", help=argparse.SUPPRESS)
     database.add_argument("path")
+    owner = commands.add_parser("_owner", help=argparse.SUPPRESS)
+    owner.add_argument("path")
     helper = commands.add_parser("_helper", help=argparse.SUPPRESS)
     helper.add_argument("--forward-env", action="store_true")
     helper.add_argument("--writable", action="store_true")
@@ -188,5 +191,15 @@ def run_sqlite(path: str) -> int:
         return 1
     except BrokenPipeError:
         sys.stderr.write("the backup was stopped\n")
+        return 1
+    return 0
+
+
+def run_owner(path: str) -> int:
+    """Prints who a file and the folder around it belong to, for `stdin.database_owner_tags`."""
+    try:
+        sys.stdout.write(f"{Ownership.of(path)} {Ownership.of(os.path.dirname(path))}\n")
+    except OSError as error:
+        sys.stderr.write(f"can't read the owner of {path}: {error.strerror}\n")
         return 1
     return 0

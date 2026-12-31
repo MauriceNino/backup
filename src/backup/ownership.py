@@ -1,5 +1,6 @@
-"""Who a file or folder belongs to, and its mode: read from the disk, from restic, and applied to the
-disk. restic restores that for all that is in a folder, but not for the folder a restore goes into."""
+"""Who a file or folder belongs to, and its mode: read from the disk, from restic or from a tag, and applied to the
+disk. restic restores that for all that is in a folder, but not for the folder a restore goes into, and the dump of a
+database has no owner at all."""
 
 import contextlib
 import os

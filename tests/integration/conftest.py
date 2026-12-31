@@ -105,6 +105,17 @@ services:
       backup.locations: local
       backup.paths: /data
 
+  sqlite:
+    image: {image}
+    entrypoint: ['sleep', 'infinity']
+    volumes:
+      - ./sqlite:/data
+    labels:
+      backup.enable: 'true'
+      backup.locations: local
+      backup.stdin.preset: sqlite:/data/app.db
+      backup.paths: /data
+
   pg:
     image: postgres:17
     environment:
@@ -210,6 +221,7 @@ def stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Stack]:
     (directory / "files").mkdir()
     (directory / "files" / "doc.txt").write_text("v1\n")
     (directory / "acme.json").write_text("v1\n")
+    (directory / "sqlite").mkdir()
     (directory / "restore").mkdir()
     instance = Stack(directory)
     try:
@@ -232,7 +244,7 @@ def stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Stack]:
                 "alpine",
                 "sh",
                 "-c",
-                "rm -rf /x/repos /x/restore",
+                "rm -rf /x/repos /x/restore /x/sqlite",
             ],
             check=False,
             capture_output=True,

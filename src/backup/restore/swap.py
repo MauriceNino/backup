@@ -146,6 +146,20 @@ def _move_companions(live: str, plan: RestorePlan) -> None:
                 _discard(companion)
 
 
+def _own_database(item: RestoreItem, live: str, new: str, plan: RestorePlan) -> None:
+    """The dump of a database belongs to root, and the app couldn't write to it. It gets the owner and mode of the
+    database it replaces, on a new host the recorded ones, and for a snapshot without them the owner of the folder."""
+    if os.path.exists(live):
+        Ownership.of(live).apply(new)
+        return
+    staging = f"{STAGING_PREFIX}{plan.stamp}"
+    if plan.snapshot.folder_owner and all(name == staging for name in os.listdir(item.destination)):
+        # An empty folder is a new one. The app has to write to it too: SQLite makes its journal there
+        plan.snapshot.folder_owner.apply(item.destination)
+    around = Ownership.of(item.destination)
+    (plan.snapshot.owner or replace(around, mode=Ownership.of(new).mode)).apply(new)
+
+
 def _swap_part(item: RestoreItem, part: str, staging: str, plan: RestorePlan) -> None:
     relative = part.lstrip("/")
     live = os.path.join(item.destination, relative)
@@ -159,6 +173,8 @@ def _swap_part(item: RestoreItem, part: str, staging: str, plan: RestorePlan) ->
         if owner := dict(item.folders).get(part):
             owner.apply(live)
         return
+    if item.database:
+        _own_database(item, live, new, plan)
     if item.file_mount:
         if item.database:
             _move_companions(live, plan)

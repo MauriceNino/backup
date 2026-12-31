@@ -12,7 +12,7 @@ from backup.ownership import Ownership
 from backup.restore.plan import RestoreError, RestorePlan, escape_glob, not_writable, plan_restore, select_parts
 from backup.restore.run import describe_plan, existing, plan_from_json, plan_to_json, restore_to_directory, shown_path
 from backup.restore.swap import restore_in_place
-from backup.snapshots import SnapshotInfo, source_tag
+from backup.snapshots import SnapshotInfo, owner_tags, source_tag
 from backup.targets import Mount
 
 SOURCES = [("/var/www/uploads", "/sources/uploads"), ("/etc/app", "/sources/config")]
@@ -732,3 +732,38 @@ class TestOwners:
 
         assert modes == {"live": 0o700, "live/var": 0o700, "live/var/log": 0o753}
         assert set(owned) == {"live/var/log"}
+
+    @pytest.mark.parametrize("recorded", [True, False])
+    @pytest.mark.parametrize("there", ["database", "other", "nothing"])
+    def test_a_database(self, tmp_path: Path, owned: dict[str, int], recorded: bool, there: str) -> None:
+        live, repo, me = tmp_path / "live", tmp_path / "repo", os.getuid()
+        live.mkdir()
+        repo.mkdir()
+        (repo / "app.db").write_text("old")
+        if there != "nothing":
+            (live / ("app.db" if there == "database" else "other")).write_text("new")
+            (live / ("app.db" if there == "database" else "other")).chmod(0o640)
+        tags = owner_tags(Ownership(5, 9, 0o600), Ownership(6, 9, 0o700)) if recorded else ()
+        snapshot = SnapshotInfo(
+            "d" * 64, SNAPSHOT.time, (*tags, source_tag("/app.db", "/data/app.db")), ("/app.db",), 1, "local"
+        )
+        plan = plan_restore(
+            snapshot,
+            [],
+            stamp="S",
+            node_type=lambda _f: "file",
+            current={"/data/app.db": source(live, "app.db", "/data/app.db")},
+            database=True,
+        )
+
+        restore_in_place(plan_from_json(plan_to_json(plan)), FakeRestic(repo))
+
+        new = "live/.restore-S/app.db"
+        if there == "database":
+            assert owned == {new: me}
+            assert (live / "app.db").stat().st_mode & 0o777 == 0o640
+        elif recorded:
+            assert owned == ({new: 5, "live": 6} if there == "nothing" else {new: 5})
+            assert (live / "app.db").stat().st_mode & 0o777 == 0o600
+        else:
+            assert owned == {new: me}
