@@ -19,7 +19,15 @@ def finished(run: "subprocess.CompletedProcess[str]", job: str, result: str) -> 
 def test_every_job_is_valid(stack: Stack) -> None:
     result = stack.backup("jobs")
 
-    for job in (APP, "bkint-bad", "bkint-soft", "bkint-files", "bkint-clash", "bkint-pg"):
+    for job in (
+        APP,
+        "bkint-bad",
+        "bkint-soft",
+        "bkint-files",
+        "bkint-clash",
+        "bkint-nested",
+        "bkint-pg",
+    ):
         assert job in result.stdout
     assert "PROBLEM" not in result.stdout
 
@@ -128,6 +136,97 @@ def test_volumes_at_the_paths_of_the_backup_container_are_backed_up_and_restored
     # The mounts of the backup container are as they were
     assert stack.exec("backup", "ls /config").split() == ["backup.yml"]
     assert "a.txt" not in stack.exec("backup", "ls /cache").split()
+
+
+@pytest.mark.parametrize("keep", [True, False])
+def test_a_single_mounted_file_is_restored_in_place(stack: Stack, keep: bool) -> None:
+    stack.exec("single", "echo v1 > /acme.json && chown 1000:1000 /acme.json && chmod 600 /acme.json")
+    assert finished(stack.backup("run", "bkint-single"), "bkint-single", "success")
+    stack.exec("single", "echo v2 > /acme.json && chown 0:0 /acme.json && chmod 644 /acme.json")
+    stack.exec("backup", "rm -rf /state/before-restore")
+
+    stack.backup("restore", "bkint-single", "--in-place", "--yes", *([] if keep else ["--no-keep"]))
+
+    assert stack.exec("single", "cat /acme.json").strip() == "v1"
+    details = (stack.directory / "acme.json").stat()
+    assert (details.st_uid, details.st_gid, details.st_mode & 0o777) == (1000, 1000, 0o600)
+    kept = "find /state/before-restore -type f -exec cat {} + 2>/dev/null || true"
+    assert stack.exec("backup", kept).strip() == ("v2" if keep else "")
+
+
+@pytest.mark.parametrize("keep", [True, False])
+def test_mounts_inside_a_restored_folder_get_their_own_data_and_owners(stack: Stack, keep: bool) -> None:
+    folders = "/data /data/plugins /data/plugins/schematics"
+    # Not in the container: one of the volumes is read-only there
+    volumes = ["-v", "bkint_nested-outer:/o", "-v", "bkint_nested-inner:/i", "-v", "bkint_nested-fixed:/f"]
+    stack.exec(
+        "nested",
+        f"rm -rf /data/.before* /data/plugins/schematics/.before* && chown 1000:1001 {folders} && chmod 2750 {folders}",
+    )
+    _docker_sh(volumes, "echo old | tee /o/a /o/plugins/a /i/a /f/a")
+    assert finished(stack.backup("run", "bkint-nested"), "bkint-nested", "success")
+    stack.exec("nested", f"chown 0:0 {folders} && chmod 755 {folders}")
+    _docker_sh(volumes, "echo new | tee /o/a /o/plugins/a /i/a /f/a")
+
+    restore = stack.backup("restore", "bkint-nested", "--in-place", "--yes", *([] if keep else ["--no-keep"]))
+
+    assert "/data/plugins/fixed is left as it is, as it is read-only" in restore.stdout + restore.stderr
+    assert _docker_sh(volumes, "cat /o/a /o/plugins/a /i/a /f/a").split() == ["old", "old", "old", "new"]
+    # Nothing is hidden below the mount points
+    assert _docker_sh(volumes, "ls -A /o/plugins/schematics /o/plugins/fixed | grep -v : || true").strip() == ""
+    kept = _docker_sh(volumes, "cat /o/.before-restore-*/a /o/.before-restore-*/plugins/a /i/.before-*/a || true")
+    assert kept.split() == (["new"] * 3 if keep else [])
+    assert _owners(stack, "nested", folders) == ["1000:1001:2750"] * 3
+
+
+@pytest.mark.parametrize("paths", [[], ["--path", "/data/plugins"]])
+def test_each_folder_on_the_way_to_a_mount_gets_its_own_owner(stack: Stack, paths: list[str]) -> None:
+    folders = "/data /data/plugins /data/plugins/schematics"
+    # Nothing but mounts in /data/plugins, and another owner and mode for each folder
+    stack.exec(
+        "nested", "rm -rf /data/.b* /data/plugins/.b* /data/plugins/a /data/plugins.b* /data/plugins/schematics/.b*"
+    )
+    stack.exec("nested", "chown 11:21 /data && chown 12:22 /data/plugins && chown 13:23 /data/plugins/schematics")
+    stack.exec("nested", "chmod 2751 /data && chmod 1770 /data/plugins && chmod 700 /data/plugins/schematics")
+    assert finished(stack.backup("run", "bkint-nested"), "bkint-nested", "success")
+    stack.exec("nested", f"chown 0:0 {folders} && chmod 755 {folders}")
+
+    stack.backup("restore", "bkint-nested", "--in-place", "--yes", *paths)
+
+    # With a path, the folder around it is left alone
+    assert _owners(stack, "nested", folders) == ["0:0:755" if paths else "11:21:2751", "12:22:1770", "13:23:700"]
+
+
+def test_a_folder_gets_its_owner_back_on_a_new_host(stack: Stack) -> None:
+    stack.exec("clash", "mkdir -p /cache/sub/deep && echo one > /cache/sub/deep/f && echo two > /cache/g")
+    stack.exec("clash", "chown -R 1000:1000 /cache && chmod 750 /cache /cache/sub")
+    assert finished(stack.backup("run", "bkint-clash"), "bkint-clash", "success")
+    wipe = "rm -rf /cache/* /cache/.b* && chown 0:0 /cache && chmod 755 /cache"
+
+    stack.exec("clash", wipe)
+    stack.backup("restore", "bkint-clash", "--in-place", "--yes")
+    assert _owners(stack, "clash", "/cache /cache/sub /cache/sub/deep") == ["1000:1000:750"] * 2 + ["1000:1000:755"]
+    assert _docker_sh(["-u", "1000:1000", "-v", "bkint_clash-cache:/c"], "touch /c/new && echo ok").strip() == "ok"
+
+    # One path: the folders made for it are as they were, the one that is there isn't touched
+    stack.exec("clash", wipe)
+    stack.backup("restore", "bkint-clash", "--in-place", "--yes", "--path", "/cache/sub/deep/f")
+    assert _owners(stack, "clash", "/cache /cache/sub /cache/sub/deep") == [
+        "0:0:755",
+        "1000:1000:750",
+        "1000:1000:755",
+    ]
+
+
+def _owners(stack: Stack, service: str, paths: str) -> list[str]:
+    return stack.exec(service, f"stat -c %u:%g:%a {paths}").split()
+
+
+def _docker_sh(options: list[str], command: str) -> str:
+    """Run a command in a container of its own, to see volumes without the mounts of the service on top of them."""
+    return subprocess.run(
+        ["docker", "run", "--rm", *options, "alpine", "sh", "-c", command], capture_output=True, text=True, check=True
+    ).stdout
 
 
 def _started_at(stack: Stack, service: str) -> str:

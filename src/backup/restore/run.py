@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from datetime import datetime
 
 from backup.helper import HELPER_DATA, helper_argv
+from backup.ownership import Ownership
 from backup.restore.plan import KEPT_PREFIX, RestoreError, RestoreFunction, RestoreItem, RestorePlan
 from backup.snapshots import SnapshotInfo
 
@@ -106,6 +107,7 @@ def plan_to_json(plan: RestorePlan) -> str:
                     "mounted": list(item.mounted),
                     "file_mount": item.file_mount,
                     "kept": item.kept,
+                    "folders": {path: str(owner) for path, owner in item.folders},
                 }
                 for item in plan.items
             ],
@@ -128,6 +130,7 @@ def plan_from_json(text: str) -> RestorePlan:
             tuple(str(path) for path in item["mounted"]),
             bool(item["file_mount"]),
             str(item["kept"]),
+            tuple((path, owner) for path, text in item["folders"].items() if (owner := Ownership.parse(text))),
         )
         for item in data["items"]
     )

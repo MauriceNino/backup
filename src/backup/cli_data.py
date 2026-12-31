@@ -550,6 +550,7 @@ def cmd_restore(
                     mounts=mounts,
                     helper=helper is not None,
                     has_content=lambda folder, snapshot_id=snapshot.id: repo.has_content(snapshot_id, folder),
+                    owners=lambda folders, snapshot_id=snapshot.id: repo.owners(snapshot_id, folders),
                     spare=posixpath.join(config.state_dir.value, "before-restore", args.job, stamp),
                 )
             )

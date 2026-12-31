@@ -9,6 +9,7 @@ import pytest
 
 from backup.config.model import Location
 from backup.config.types import Retention
+from backup.ownership import Ownership
 from backup.restic import (
     Repository,
     ResticError,
@@ -320,6 +321,8 @@ class TestReadingWithRestic:
         assert repo.node_type(first, str(root)) == "dir"
         assert repo.node_type(first, str(tmp_path / "src" / "one.conf")) == "file"
         assert repo.node_type(first, str(tmp_path / "nope")) is None
+        folders = [str(root), str(root / "sub")]
+        assert repo.owners(first, [*folders, str(tmp_path / "nope")]) == {f: Ownership.of(f) for f in folders}
         assert sorted(n["path"] for n in repo.ls(first, str(root))) == ["/a.txt", "/sub", "/sub/b.txt"]
         assert [n["path"] for n in repo.ls(first, str(root), "/sub")] == ["/sub", "/sub/b.txt"]
 

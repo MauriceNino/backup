@@ -17,6 +17,7 @@ from typing import Any, Protocol, cast
 from backup.config.model import Location
 from backup.config.types import Retention
 from backup.helper import HELPER_DATA, helper_argv
+from backup.ownership import Ownership
 from backup.snapshots import FILES_TAG, SnapshotInfo, parse_snapshots, stdin_tag
 
 log = logging.getLogger("backup")
@@ -508,6 +509,20 @@ class Repository:
             for message in _messages([line]):
                 if message.get("struct_type") == "node" and str(message.get("path", "")).startswith(folder + "/"):
                     found = True
+        return found
+
+    def owners(self, snapshot: str, folders: Sequence[str]) -> dict[str, Ownership]:
+        """The owner and mode of folders of a snapshot, without the ones it doesn't have."""
+        wanted = set(folders)
+        found: dict[str, Ownership] = {}
+        if not wanted:
+            return found
+        # All of the output is read, as in `node_type`
+        for line in _stream(["ls", snapshot, "--json", "--", *sorted(wanted)], self._env):
+            for message in _messages([line]):
+                path = str(message.get("path"))
+                if message.get("type") == "dir" and path in wanted and (owner := Ownership.from_node(message)):
+                    found[path] = owner
         return found
 
     def ls(self, snapshot: str, subfolder: str, path: str = "/") -> Iterator[dict[str, Any]]:

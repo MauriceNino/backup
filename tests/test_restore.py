@@ -8,6 +8,7 @@ from typing import BinaryIO
 import pytest
 
 from backup.mounts import Source
+from backup.ownership import Ownership
 from backup.restore.plan import RestoreError, RestorePlan, escape_glob, not_writable, plan_restore, select_parts
 from backup.restore.run import describe_plan, existing, plan_from_json, plan_to_json, restore_to_directory, shown_path
 from backup.restore.swap import restore_in_place
@@ -206,6 +207,7 @@ class FakeRestic:
             destination = Path(target) / relative.lstrip("/")
             if path.is_dir():
                 destination.mkdir(parents=True, exist_ok=True)
+                shutil.copymode(path, destination)
             else:
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(path, destination)
@@ -648,3 +650,85 @@ class TestMountedFiles:
             restore_in_place(self.plan(tmp_path), FakeRestic(repo))
 
         assert live.read_text() == "new and longer"
+
+
+class TestOwners:
+    """The numbers are made up, `chown` only writes down what it is told."""
+
+    @pytest.fixture(autouse=True)
+    def owned(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
+        owned: dict[str, int] = {}
+
+        def chown(path: str, uid: int, _gid: int) -> None:
+            owned[str(Path(path).relative_to(tmp_path))] = uid
+
+        monkeypatch.setattr(os, "chown", chown)
+        return owned
+
+    @staticmethod
+    def owners(folders: Sequence[str]) -> dict[str, Ownership]:
+        known = {"/s/app": Ownership(1, 9, 0o751), "/s/app/var": Ownership(2, 9, 0o752)}
+        return {folder: known[folder] for folder in folders if folder in known}
+
+    def restore(self, tmp_path: Path, paths: Sequence[str], mounts: Sequence[Mount] = ()) -> dict[str, int]:
+        """Returns the modes of the folders. The ones in the snapshot say which folder they are of."""
+        repo, live = tmp_path / "repo", tmp_path / "live"
+        (repo / "s/app/var/log").mkdir(parents=True)
+        (repo / "s/app/var/log/l").write_text("old")
+        (repo / "s/app/var").chmod(0o752)
+        (repo / "s/app/var/log").chmod(0o753)
+        plan = plan_restore(
+            snapshot_of(("/app", "/s/app")),
+            paths,
+            stamp="S",
+            node_type=dirs,
+            current={"/app": source(tmp_path, "live", "/app")},
+            mounts=mounts,
+            owners=self.owners,
+        )
+        restore_in_place(plan_from_json(plan_to_json(plan)), FakeRestic(repo))
+        found = [live, *(path for path in live.rglob("*") if path.is_dir() and "before" not in str(path))]
+        return {str(path.relative_to(tmp_path)): path.stat().st_mode & 0o777 for path in found}
+
+    def test_the_folder_itself(self, tmp_path: Path, owned: dict[str, int]) -> None:
+        (tmp_path / "live").mkdir()
+
+        modes = self.restore(tmp_path, [])
+
+        assert modes == {"live": 0o751, "live/var": 0o752, "live/var/log": 0o753}
+        assert owned == {"live": 1}
+
+    @pytest.mark.parametrize("paths", [[], ["/app/var"]])
+    def test_folders_that_lead_to_a_mount(self, tmp_path: Path, owned: dict[str, int], paths: list[str]) -> None:
+        (tmp_path / "live/var/uploads").mkdir(parents=True)
+        for folder in ("live", "live/var", "live/var/uploads"):
+            (tmp_path / folder).chmod(0o700)
+
+        modes = self.restore(tmp_path, paths, [mounted_at("/app"), mounted_at("/app/var/uploads")])
+
+        # The mount in it isn't part of this, and neither is the folder around a path
+        assert modes == {
+            "live": 0o700 if paths else 0o751,
+            "live/var": 0o752,
+            "live/var/log": 0o753,
+            "live/var/uploads": 0o700,
+        }
+        assert set(owned) == ({"live/var"} if paths else {"live", "live/var"})
+
+    def test_a_folder_to_a_mount_that_the_snapshot_lacks_stays_as_it_is(self, tmp_path: Path) -> None:
+        (tmp_path / "live/later/mount").mkdir(parents=True)
+        (tmp_path / "live/later").chmod(0o700)
+
+        modes = self.restore(tmp_path, [], [mounted_at("/app"), mounted_at("/app/later/mount")])
+
+        assert modes["live/later"] == 0o700
+
+    def test_a_path_changes_only_the_folders_that_are_made_for_it(self, tmp_path: Path, owned: dict[str, int]) -> None:
+        (tmp_path / "live/var").mkdir(parents=True)
+        for folder in ("live", "live/var"):
+            (tmp_path / folder).chmod(0o700)
+
+        modes = self.restore(tmp_path, ["/app/var/log/l"])
+
+        assert modes == {"live": 0o700, "live/var": 0o700, "live/var/log": 0o753}
+        assert set(owned) == {"live/var/log"}

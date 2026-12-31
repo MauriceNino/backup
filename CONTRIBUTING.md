@@ -161,6 +161,7 @@ update one, change the version and both checksums (from `SHA256SUMS` on the rele
   - `snapshots.py`, `cli_data.py`: Choosing a snapshot, and the commands that list and restore.
   - `restore/`: Planning a restore (`plan.py`), restoring into a directory or through a helper container (`run.py`), and
     replacing the live data in place (`swap.py`). No Docker in here.
+  - `ownership.py`: The owner and mode of a file: from the disk, from restic, and applied to the disk.
   - `stdin.py`, `containers.py`, `cli_helpers.py`: What a stdin backup runs, stopping and starting containers with crash
     recovery, and the hidden `backup _exec`, `_sqlite` and `_helper` commands that restic and the runs start to stream the
     data, and the `_entry` and `_apply_restore` ones that run inside a helper container.

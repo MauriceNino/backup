@@ -11,8 +11,18 @@ import posixpath
 import shutil
 import tempfile
 from collections.abc import Sequence
+from dataclasses import replace
 
-from backup.restore.plan import KEPT_PREFIX, RestoreError, RestoreFunction, RestoreItem, RestorePlan, escape_glob
+from backup.ownership import Ownership
+from backup.restore.plan import (
+    KEPT_PREFIX,
+    RestoreError,
+    RestoreFunction,
+    RestoreItem,
+    RestorePlan,
+    escape_glob,
+    folders_above,
+)
 
 STAGING_PREFIX = ".restore-"
 DATABASE_COMPANIONS = ("-wal", "-shm", "-journal")
@@ -23,6 +33,17 @@ def _discard(path: str) -> None:
         shutil.rmtree(path)
     else:
         os.unlink(path)
+
+
+def _make_folders(path: str, owner: Ownership | None = None) -> None:
+    """Make a folder and the missing ones above it. They belong to `owner`, or else to the owner of the folder they are
+    in. A folder that is there stays as it is."""
+    if os.path.isdir(path):
+        return
+    above = os.path.dirname(path)
+    _make_folders(above)
+    os.mkdir(path)
+    (owner or replace(Ownership.of(above), mode=Ownership.of(path).mode)).apply(path)
 
 
 def _move_aside(path: str, kept: str | None) -> None:
@@ -46,8 +67,8 @@ def _check_mount_parents(new: str, mounted: Sequence[str], shown: str) -> None:
 
 def _swap_folder(live: str, new: str, kept: str | None, mounted: Sequence[str], skip: str = "") -> None:
     """Replace the content of `live` with that of `new`. Mount points (`mounted`, paths below `live`) can't be moved,
-    and a folder that leads to one would take the mount with it, so those folders stay and only their content is
-    replaced."""
+    and a folder that leads to one would take the mount with it, so those folders stay: only their content is replaced,
+    and they get the owner and mode of the ones in `new`."""
     below: dict[str, list[str]] = {}
     for mount in mounted:
         name, _, rest = mount.strip("/").partition("/")
@@ -63,6 +84,8 @@ def _swap_folder(live: str, new: str, kept: str | None, mounted: Sequence[str], 
                 None if kept is None else os.path.join(kept, name),
                 rest,
             )
+            if os.path.isdir(os.path.join(new, name)):
+                Ownership.of(os.path.join(new, name)).apply(os.path.join(live, name))
     for name in os.listdir(new) if os.path.isdir(new) else ():
         if name not in below:
             os.rename(os.path.join(new, name), os.path.join(live, name))
@@ -75,6 +98,8 @@ def _swap_whole(item: RestoreItem, staging: str, plan: RestorePlan) -> None:
     kept = os.path.join(destination, f"{KEPT_PREFIX}{plan.stamp}") if plan.keep else None
     _check_mount_parents(staging, item.mounted, item.target_path)
     _swap_folder(destination, staging, kept, item.mounted, skip=os.path.basename(staging))
+    if owner := dict(item.folders).get("/"):
+        owner.apply(destination)
 
 
 def _copy_file(source: str, target: str) -> None:
@@ -131,6 +156,8 @@ def _swap_part(item: RestoreItem, part: str, staging: str, plan: RestorePlan) ->
         _check_mount_parents(new, mounted, item.shown(part))
         os.makedirs(live, exist_ok=True)
         _swap_folder(live, new, f"{live}{KEPT_PREFIX}{plan.stamp}" if plan.keep else None, mounted)
+        if owner := dict(item.folders).get(part):
+            owner.apply(live)
         return
     if item.file_mount:
         if item.database:
@@ -141,7 +168,9 @@ def _swap_part(item: RestoreItem, part: str, staging: str, plan: RestorePlan) ->
         _move_aside(live, f"{live}{KEPT_PREFIX}{plan.stamp}" if plan.keep else None)
     if item.database:
         _move_companions(live, plan)
-    os.makedirs(os.path.dirname(live), exist_ok=True)
+    for above in folders_above(part):
+        restored = Ownership.of(os.path.join(staging, above.lstrip("/")))
+        _make_folders(os.path.join(item.destination, above.lstrip("/")), restored)
     os.rename(new, live)
 
 
@@ -170,7 +199,7 @@ def restore_in_place(plan: RestorePlan, restore: RestoreFunction) -> int:
     The caller has stopped the container."""
     total = 0
     for item in plan.items:
-        os.makedirs(item.destination, exist_ok=True)
+        _make_folders(item.destination, dict(item.folders).get("/"))
         if item.file_mount:
             # Nothing is renamed, and the folder around the file may be on a disk that is too small for it
             staging = tempfile.mkdtemp(prefix="restore-")

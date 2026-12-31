@@ -255,6 +255,7 @@ class TestReadOnlyRestore:
 
         monkeypatch.setattr(cli_data.Repository, "snapshots", lambda self, job=None: [SNAPSHOT])  # pyright: ignore[reportUnknownLambdaType]
         monkeypatch.setattr(cli_data.Repository, "node_type", lambda self, snapshot, path: "dir")  # pyright: ignore[reportUnknownLambdaType]
+        monkeypatch.setattr(cli_data.Repository, "owners", lambda self, snapshot, folders: {})  # pyright: ignore[reportUnknownLambdaType]
         fake = SimpleNamespace(
             name="shop",
             target=SimpleNamespace(name="shop-app-1", running=True, mounts=()),
@@ -328,6 +329,7 @@ def test_in_place_restores_the_files_and_then_the_database(
 
     monkeypatch.setattr(cli_data.Repository, "snapshots", lambda self, job=None: [files, dump])  # pyright: ignore[reportUnknownLambdaType]
     monkeypatch.setattr(cli_data.Repository, "node_type", lambda self, s, path: "file" if path == "/app.db" else "dir")  # pyright: ignore[reportUnknownLambdaType]
+    monkeypatch.setattr(cli_data.Repository, "owners", lambda self, s, folders: {})  # pyright: ignore[reportUnknownLambdaType]
     monkeypatch.setattr(cli_data.Repository, "restore", restore)
     mount = Mount("volume", "/sources/data", "", "shop_data", False)
     fake = SimpleNamespace(

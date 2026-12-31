@@ -129,6 +129,8 @@ Or start your old Compose file on the new host, and restore in place once the co
   nothing of it, it's left as it is, and the restore says so before it asks.
 - A single mounted file can't be replaced, so its content is overwritten. The old content is saved next to it when it's
   inside another mount, and in `/state/before-restore/` otherwise.
+- Files and folders get the owner and mode they had in the snapshot, also the folder that is restored itself. With
+  `--path`, only what is restored and the folders that have to be made for it, those that are there stay as they are.
 - If something fails after the container was stopped, it stays stopped, since starting an app on half-restored data is
   worse.
 - `backup.stop.with` services aren't stopped for a restore.

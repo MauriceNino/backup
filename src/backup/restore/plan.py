@@ -11,10 +11,11 @@ own file system, so the outer one leaves the inner one out.
 import posixpath
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from backup.helper import helper_path
 from backup.mounts import Source
+from backup.ownership import Ownership
 from backup.snapshots import SnapshotInfo
 from backup.targets import Mount
 
@@ -57,6 +58,9 @@ class RestoreItem:
     file_mount: bool = False
     # Where the old content of that file is saved
     kept: str = ""
+    # The owner and mode in the snapshot of the folders that restic restores into, by the part (`/` is the folder
+    # itself). It only sets those of what is below them
+    folders: tuple[tuple[str, Ownership], ...] = ()
 
     @property
     def whole(self) -> bool:
@@ -97,6 +101,12 @@ def _below(path: str, base: str) -> str | None:
         return "/"
     prefix = base.rstrip("/") + "/"
     return "/" + path[len(prefix) :] if path.startswith(prefix) else None
+
+
+def folders_above(path: str) -> tuple[str, ...]:
+    """The folders above a path, without `/`: `/a` and `/a/b` for `/a/b/c`."""
+    names = path.strip("/").split("/")[:-1]
+    return tuple("/" + "/".join(names[: count + 1]) for count in range(len(names)))
 
 
 def select_parts(sources: Sequence[tuple[str, str]], paths: Sequence[str]) -> dict[str, list[str]]:
@@ -171,6 +181,7 @@ class _InPlacePlanner:
     keep: bool
     database: bool
     spare: str
+    owners: Callable[[Sequence[str]], Mapping[str, Ownership]]
     # The folder of each source in the snapshot, by container path
     local_of: dict[str, str] = field(init=False)
     # What is still to plan, by container path: the parts and the folder in the snapshot
@@ -193,8 +204,17 @@ class _InPlacePlanner:
             target = next(t for t in self.pending if not any(_contains(other, t) for other in self.pending))
             parts, folder = self.pending.pop(target)
             if item := self._item(target, parts, folder):
-                items.append(item)
+                items.append(self._with_folders(item))
         return items, self.left
+
+    def _with_folders(self, item: RestoreItem) -> RestoreItem:
+        # The dump of a database is at the root of its snapshot, and has no folder
+        if item.folder == "/":
+            return item
+        tops = ("/", *(part for part in item.parts if item.mounted_in(part)))
+        folders = {part: posixpath.join(item.folder, part.lstrip("/")).rstrip("/") for part in tops}
+        found = self.owners(tuple(folders.values()))
+        return replace(item, folders=tuple((part, found[path]) for part, path in folders.items() if path in found))
 
     def _extra_source(self, target: str) -> Source:
         """A mount that isn't backed up on its own. Only a helper container gets to restore those."""
@@ -307,13 +327,15 @@ def plan_restore(
     helper: bool = False,
     has_content: Callable[[str], bool] = lambda _folder: True,
     spare: str = "",
+    owners: Callable[[Sequence[str]], Mapping[str, Ownership]] = lambda _folders: {},
 ) -> RestorePlan:
     """With `directory`, restore into it. With `current` (the sources of the container as the backup container sees
     them now, by container path), restore in place.
 
     `mounts` are the mounts of the container. With `helper`, a helper container reads and writes them, so a mount inside
     another one that isn't backed up on its own can be restored from the data of the outer one. `spare` is a lasting
-    folder for the old content of a mounted file that has no other place."""
+    folder for the old content of a mounted file that has no other place. `owners` tells who folders of the snapshot
+    belong to."""
     if (directory is None) == (current is None):
         raise ValueError("a restore goes either into a directory or in place")
     selected = select_parts(snapshot.sources, paths)
@@ -322,7 +344,9 @@ def plan_restore(
         items = _directory_items(snapshot, selected, directory, node_type, database)
         return RestorePlan(snapshot, tuple(items), False, stamp, keep)
     by_path = {mount.destination: mount for mount in mounts}
-    planner = _InPlacePlanner(snapshot, current, by_path, node_type, has_content, helper, stamp, keep, database, spare)
+    planner = _InPlacePlanner(
+        snapshot, current, by_path, node_type, has_content, helper, stamp, keep, database, spare, owners
+    )
     items, left = planner.plan(selected)
     if not items:
         reasons = ", ".join(f"{path} ({why})" for path, why in sorted(left.items()))

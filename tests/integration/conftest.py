@@ -81,6 +81,30 @@ services:
       backup.locations: local
       backup.exclude: '*.tmp'
 
+  # A single mounted file
+  single:
+    image: alpine
+    command: sleep infinity
+    volumes:
+      - ./acme.json:/acme.json
+    labels:
+      backup.enable: 'true'
+      backup.locations: local
+      backup.paths: /acme.json
+
+  # Mounts inside another one, and only the outer one is named
+  nested:
+    image: alpine
+    command: sleep infinity
+    volumes:
+      - nested-outer:/data
+      - nested-inner:/data/plugins/schematics
+      - nested-fixed:/data/plugins/fixed:ro
+    labels:
+      backup.enable: 'true'
+      backup.locations: local
+      backup.paths: /data
+
   pg:
     image: postgres:17
     environment:
@@ -114,6 +138,9 @@ volumes:
   cache: {{}}
   clash-cache: {{}}
   clash-config: {{}}
+  nested-outer: {{}}
+  nested-inner: {{}}
+  nested-fixed: {{}}
 """
 
 CONFIG = """
@@ -182,6 +209,7 @@ def stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Stack]:
     (directory / "restic-password").write_text("integration-test\n")
     (directory / "files").mkdir()
     (directory / "files" / "doc.txt").write_text("v1\n")
+    (directory / "acme.json").write_text("v1\n")
     (directory / "restore").mkdir()
     instance = Stack(directory)
     try:
@@ -195,7 +223,17 @@ def stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Stack]:
         instance.compose("down", "-v", "--remove-orphans", check=False)
         # The repositories were written by root in the container
         subprocess.run(
-            ["docker", "run", "--rm", "-v", f"{directory}:/x", "alpine", "sh", "-c", "rm -rf /x/repos /x/restore"],
+            [
+                "docker",
+                "run",
+                "--rm",
+                "-v",
+                f"{directory}:/x",
+                "alpine",
+                "sh",
+                "-c",
+                "rm -rf /x/repos /x/restore",
+            ],
             check=False,
             capture_output=True,
         )
