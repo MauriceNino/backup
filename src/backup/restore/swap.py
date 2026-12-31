@@ -1,13 +1,15 @@
-"""Doing an in-place restore that `plan` planned: restoring into a staging folder and swapping it with the live data.
-This runs in the backup container or in a helper container, wherever the data is mounted.
+"""Doing an in-place restore that `plan` planned: restoring into a staging folder and swapping it with the
+live data. This runs in the backup container or in a helper container, wherever the data is mounted.
 
 A mount point can't be renamed or deleted. So the folders that lead to a mount inside another one stay where they are,
-and only their content is replaced.
+and only their content is replaced, and the content of a mounted file is overwritten.
 """
 
+import contextlib
 import os
 import posixpath
 import shutil
+import tempfile
 from collections.abc import Sequence
 
 from backup.restore.plan import KEPT_PREFIX, RestoreError, RestoreFunction, RestoreItem, RestorePlan, escape_glob
@@ -75,6 +77,50 @@ def _swap_whole(item: RestoreItem, staging: str, plan: RestorePlan) -> None:
     _swap_folder(destination, staging, kept, item.mounted, skip=os.path.basename(staging))
 
 
+def _copy_file(source: str, target: str) -> None:
+    """Write the content of `source` into `target`, which stays the same file, with the owner and mode of `source`."""
+    # Without O_CREAT for a file that is there: in a sticky folder, Linux refuses that for a file of another user
+    flags = os.O_WRONLY | (os.O_TRUNC if os.path.exists(target) else os.O_CREAT | os.O_EXCL)
+    with open(source, "rb") as reader, os.fdopen(os.open(target, flags, 0o600), "wb") as writer:
+        shutil.copyfileobj(reader, writer)
+    details = os.stat(source)
+    # Only root may give a file away, and only the owner may change its mode
+    with contextlib.suppress(PermissionError):
+        os.chown(target, details.st_uid, details.st_gid)
+    with contextlib.suppress(PermissionError):
+        shutil.copystat(source, target)
+
+
+def _overwrite(live: str, new: str, kept: str, shown: str) -> None:
+    """Replace the content of a mounted file. Writing can fail halfway, so the old content is saved first (to `kept`, or
+    only until this worked) and written back then."""
+    if os.path.islink(new) or not os.path.isfile(new):
+        raise RestoreError(f"{shown} is a mounted file, but not a file in the snapshot")
+    saved = kept or f"{new}.old"
+    os.makedirs(os.path.dirname(saved), mode=0o700, exist_ok=True)
+    _copy_file(live, saved)
+    try:
+        _copy_file(new, live)
+    except OSError as error:
+        try:
+            _copy_file(saved, live)
+        except OSError:
+            where = f", its old content is in {kept}" if kept else ""
+            raise RestoreError(f"writing {shown} failed halfway ({error.strerror}){where}") from None
+        raise RestoreError(f"writing {shown} failed ({error.strerror}), it has its old content again") from None
+
+
+def _move_companions(live: str, plan: RestorePlan) -> None:
+    """The write-ahead log and the shared memory of the old database don't fit the restored file."""
+    for suffix in DATABASE_COMPANIONS:
+        companion = live + suffix
+        if os.path.lexists(companion):
+            if plan.keep:
+                os.rename(companion, f"{companion}{KEPT_PREFIX}{plan.stamp}")
+            else:
+                _discard(companion)
+
+
 def _swap_part(item: RestoreItem, part: str, staging: str, plan: RestorePlan) -> None:
     relative = part.lstrip("/")
     live = os.path.join(item.destination, relative)
@@ -86,17 +132,15 @@ def _swap_part(item: RestoreItem, part: str, staging: str, plan: RestorePlan) ->
         os.makedirs(live, exist_ok=True)
         _swap_folder(live, new, f"{live}{KEPT_PREFIX}{plan.stamp}" if plan.keep else None, mounted)
         return
+    if item.file_mount:
+        if item.database:
+            _move_companions(live, plan)
+        _overwrite(live, new, item.kept, item.shown(part))
+        return
     if os.path.lexists(live):
         _move_aside(live, f"{live}{KEPT_PREFIX}{plan.stamp}" if plan.keep else None)
     if item.database:
-        # The write-ahead log and the shared memory of the old database don't fit the restored file
-        for suffix in DATABASE_COMPANIONS:
-            companion = live + suffix
-            if os.path.lexists(companion):
-                if plan.keep:
-                    os.rename(companion, f"{companion}{KEPT_PREFIX}{plan.stamp}")
-                else:
-                    _discard(companion)
+        _move_companions(live, plan)
     os.makedirs(os.path.dirname(live), exist_ok=True)
     os.rename(new, live)
 
@@ -122,12 +166,17 @@ def _restore_staging(item: RestoreItem, snapshot: str, staging: str, restore: Re
 def restore_in_place(plan: RestorePlan, restore: RestoreFunction) -> int:
     """For each folder: restore into a staging folder next to the live data (the same file system, so the swap is a
     rename), and only when that worked move what is there aside and the restored data in. A restore that fails halfway
-    leaves the live data as it was. The caller has stopped the container."""
+    leaves the live data as it was. A mounted file is restored into a temporary folder and written into the old one.
+    The caller has stopped the container."""
     total = 0
     for item in plan.items:
         os.makedirs(item.destination, exist_ok=True)
-        staging = os.path.join(item.destination, f"{STAGING_PREFIX}{plan.stamp}")
-        os.makedirs(staging)
+        if item.file_mount:
+            # Nothing is renamed, and the folder around the file may be on a disk that is too small for it
+            staging = tempfile.mkdtemp(prefix="restore-")
+        else:
+            staging = os.path.join(item.destination, f"{STAGING_PREFIX}{plan.stamp}")
+            os.makedirs(staging)
         try:
             total += _restore_staging(item, plan.snapshot.id, staging, restore)
             if item.whole:

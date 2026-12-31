@@ -40,6 +40,10 @@ def describe_plan(
         for part in item.parts:
             where = item.destination if part == "/" else posixpath.join(item.destination, part.lstrip("/"))
             lines.append(f"  {item.shown(part)}  ->  {where}")
+    for item in plan.items:
+        if item.file_mount:
+            old = f", the old content is saved to {item.kept}" if item.kept else ""
+            lines.append(f"  {item.shown(item.parts[0])} is a mounted file and is overwritten{old}")
     for path, why in plan.left:
         lines.append(f"  {path} is left as it is, as {why}")
     if plan.in_place and footer:
@@ -55,7 +59,7 @@ def describe_plan(
             lines.append(f"  {container} isn't running")
         if not plan.keep:
             lines.append("  what is there now is DELETED")
-        else:
+        elif not all(item.file_mount for item in plan.items):
             lines.append(f"  what is there now is moved aside, to {KEPT_PREFIX}{plan.stamp} next to or inside it")
     return lines
 
@@ -95,6 +99,8 @@ def plan_to_json(plan: RestorePlan) -> str:
                     "destination": item.destination,
                     "database": item.database,
                     "mounted": list(item.mounted),
+                    "file_mount": item.file_mount,
+                    "kept": item.kept,
                 }
                 for item in plan.items
             ],
@@ -115,6 +121,8 @@ def plan_from_json(text: str) -> RestorePlan:
             None,
             bool(item["database"]),
             tuple(str(path) for path in item["mounted"]),
+            bool(item["file_mount"]),
+            str(item["kept"]),
         )
         for item in data["items"]
     )

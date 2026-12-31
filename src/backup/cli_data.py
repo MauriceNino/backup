@@ -550,6 +550,7 @@ def cmd_restore(
                     mounts=mounts,
                     helper=helper is not None,
                     has_content=lambda folder, snapshot_id=snapshot.id: repo.has_content(snapshot_id, folder),
+                    spare=posixpath.join(config.state_dir.value, "before-restore", args.job, stamp),
                 )
             )
         except (RestoreError, ResticError) as error:
@@ -697,7 +698,10 @@ def _perform(
     _say("ok", f"Restored {files} files and folders in {time.monotonic() - started:.0f}s.")
     if first.in_place and first.keep:
         marker = ".before-restore-" + first.stamp
-        _say("info", f"What was there before is in the folders and files called {marker}. Remove them when done.")
+        if any(not item.file_mount for plan in plans for item in plan.items):
+            _say("info", f"What was there before is in the folders and files called {marker}. Remove them when done.")
+        for item in (item for plan in plans for item in plan.items if item.kept):
+            _say("info", f"The old content of {item.shown(item.parts[0])} is in {item.kept}")
     return 0
 
 

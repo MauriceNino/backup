@@ -52,6 +52,10 @@ class RestoreItem:
     database: bool = False
     # Mounts inside the folder, as paths below it: they aren't part of this restore and are left where they are
     mounted: tuple[str, ...] = ()
+    # A file that is a mount of its own: it can't be renamed, so its content is overwritten
+    file_mount: bool = False
+    # Where the old content of that file is saved
+    kept: str = ""
 
     @property
     def whole(self) -> bool:
@@ -165,6 +169,7 @@ class _InPlacePlanner:
     stamp: str
     keep: bool
     database: bool
+    spare: str
     # The folder of each source in the snapshot, by container path
     local_of: dict[str, str] = field(init=False)
     # What is still to plan, by container path: the parts and the folder in the snapshot
@@ -231,13 +236,35 @@ class _InPlacePlanner:
             self.pending[path] = (["/"] if "/" in wanted else sorted(wanted), folder)
 
     def _file_item(self, target: str, folder: str, source: Source) -> RestoreItem | None:
-        if target in self.mounts and any(_contains(path, target) for path in self.mounts):
-            # A file mounted inside another mount can't be replaced
-            self.left[target] = "it is a single file"
-            return None
         target_folder, folder, parts = _as_part(target, folder, ())
-        destination = posixpath.dirname(source.local_path)
-        return RestoreItem(target_folder, folder, tuple(parts), destination, source, self.database)
+        nested = any(_contains(path, target) for path in self.mounts)
+        file_mount = target in self.mounts
+        if file_mount and nested and source.target_read_only:
+            self.left[target] = "it is a read-only file"
+            return None
+        kept = self._old_file_path(target, nested) if file_mount and self.keep else ""
+        return RestoreItem(
+            target_folder,
+            folder,
+            tuple(parts),
+            posixpath.dirname(source.local_path),
+            source,
+            self.database,
+            file_mount=file_mount,
+            kept=kept,
+        )
+
+    def _old_file_path(self, target: str, nested: bool) -> str:
+        """Where the old content of a mounted file goes: next to it when that is in another mount, which lasts, and into
+        `spare` when the folder around it is the container's own file system."""
+        suffix = f"{KEPT_PREFIX}{self.stamp}"
+        if nested and self.helper:
+            # A helper container sees the file where the container does
+            return (self.current[target].local_path if target in self.current else target) + suffix
+        around = max((path for path in self.current if _contains(path, target)), key=len, default=None)
+        if around is not None:
+            return posixpath.join(self.current[around].local_path, posixpath.relpath(target, around)) + suffix
+        return posixpath.join(self.spare, target.lstrip("/"))
 
 
 def _directory_items(
@@ -274,12 +301,14 @@ def plan_restore(
     mounts: Sequence[Mount] = (),
     helper: bool = False,
     has_content: Callable[[str], bool] = lambda _folder: True,
+    spare: str = "",
 ) -> RestorePlan:
     """With `directory`, restore into it. With `current` (the sources of the container as the backup container sees
     them now, by container path), restore in place.
 
     `mounts` are the mounts of the container. With `helper`, a helper container reads and writes them, so a mount inside
-    another one that isn't backed up on its own can be restored from the data of the outer one."""
+    another one that isn't backed up on its own can be restored from the data of the outer one. `spare` is a lasting
+    folder for the old content of a mounted file that has no other place."""
     if (directory is None) == (current is None):
         raise ValueError("a restore goes either into a directory or in place")
     selected = select_parts(snapshot.sources, paths)
@@ -288,7 +317,7 @@ def plan_restore(
         items = _directory_items(snapshot, selected, directory, node_type, database)
         return RestorePlan(snapshot, tuple(items), False, stamp, keep)
     by_path = {mount.destination: mount for mount in mounts}
-    planner = _InPlacePlanner(snapshot, current, by_path, node_type, has_content, helper, stamp, keep, database)
+    planner = _InPlacePlanner(snapshot, current, by_path, node_type, has_content, helper, stamp, keep, database, spare)
     items, left = planner.plan(selected)
     if not items:
         reasons = ", ".join(f"{path} ({why})" for path, why in sorted(left.items()))

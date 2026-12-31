@@ -3,6 +3,7 @@ import shutil
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import BinaryIO
 
 import pytest
 
@@ -555,18 +556,82 @@ class TestNestedMounts:
         assert plan([], read_only=True).left == (("/app/var/uploads", "it is read-only"),)
         assert inner.is_dir()
 
-    def test_a_single_file_mounted_inside_is_left(self, tmp_path: Path) -> None:
-        app = tmp_path / "app"
-        current = {"/app": source(tmp_path, "app", "/app"), "/app/c.yml": source(tmp_path, "c.yml", "/app/c.yml")}
 
+class TestMountedFiles:
+    def plan(self, tmp_path: Path, *, keep: bool = True, nested: bool = False, read_only: bool = False) -> RestorePlan:
+        target = "/app/c.yml" if nested else "/etc/c.yml"
+        current = {
+            target: Source(
+                target,
+                str(tmp_path / "live/c.yml"),
+                mounted_at(target),
+                writable=not read_only,
+                target_read_only=read_only,
+            )
+        }
+        sources = [(target, "/s/c.yml")]
+        mounts = [mounted_at(target, read_only=read_only)]
+        if nested:
+            current["/app"] = source(tmp_path, "live", "/app")
+            sources.append(("/app", "/s/app"))
+            mounts.append(mounted_at("/app"))
         plan = plan_restore(
-            snapshot_of(("/app", "/s/app"), ("/app/c.yml", "/s/c.yml")),
-            [],
+            snapshot_of(*sources),
+            [target],
             stamp="S",
             node_type=lambda folder: "file" if folder.endswith(".yml") else "dir",
             current=current,
-            mounts=(mounted_at("/app"), mounted_at("/app/c.yml")),
+            keep=keep,
+            mounts=mounts,
+            spare=str(tmp_path / "spare"),
         )
+        return plan
 
-        assert [(i.destination, i.mounted) for i in plan.items] == [(str(app), ("/c.yml",))]
-        assert plan.left == (("/app/c.yml", "it is a single file"),)
+    def setup(self, tmp_path: Path) -> tuple[Path, Path]:
+        repo, live = tmp_path / "repo", tmp_path / "live/c.yml"
+        (repo / "s").mkdir(parents=True)
+        (repo / "s/c.yml").write_text("old")
+        live.parent.mkdir()
+        live.write_text("new and longer")
+        return repo, live
+
+    @pytest.mark.parametrize("keep", [True, False])
+    def test_the_content_is_written_into_the_same_file(self, tmp_path: Path, keep: bool) -> None:
+        repo, live = self.setup(tmp_path)
+        inode = live.stat().st_ino
+
+        plan = self.plan(tmp_path, keep=keep)
+        assert ".before-restore-S next to" not in "\n".join(describe_plan(plan, None, "l", False))
+        restore_in_place(plan_from_json(plan_to_json(plan)), FakeRestic(repo))
+
+        assert (live.read_text(), live.stat().st_ino) == ("old", inode)
+        saved = tmp_path / "spare/etc/c.yml"
+        assert (saved.read_text() if keep else saved.exists()) == ("new and longer" if keep else False)
+        assert [p.name for p in live.parent.iterdir()] == ["c.yml"]
+
+    def test_the_old_content_of_a_nested_file_stays_in_the_mount_around_it(self, tmp_path: Path) -> None:
+        plan = self.plan(tmp_path, nested=True)
+
+        assert [i.kept for i in plan.items] == [f"{tmp_path}/live/c.yml.before-restore-S"]
+        assert "is a mounted file and is overwritten" in "\n".join(describe_plan(plan, None, "l", False))
+
+    def test_a_read_only_nested_file_is_left(self, tmp_path: Path) -> None:
+        with pytest.raises(RestoreError, match="it is a read-only file"):
+            self.plan(tmp_path, nested=True, read_only=True)
+
+    def test_a_failed_write_puts_the_old_content_back(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        repo, live = self.setup(tmp_path)
+        real = shutil.copyfileobj
+
+        def full_disk(reader: BinaryIO, writer: BinaryIO) -> None:
+            if Path(str(reader.name)).parent.name.startswith("restore-"):
+                writer.write(b"o")
+                raise OSError(28, "No space left on device")
+            real(reader, writer)
+
+        monkeypatch.setattr(shutil, "copyfileobj", full_disk)
+
+        with pytest.raises(RestoreError, match="it has its old content again"):
+            restore_in_place(self.plan(tmp_path), FakeRestic(repo))
+
+        assert live.read_text() == "new and longer"

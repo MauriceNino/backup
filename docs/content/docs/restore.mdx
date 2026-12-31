@@ -127,7 +127,8 @@ Or start your old Compose file on the new host, and restore in place once the co
   `.before-restore-<time>` folder. This also works when only the outer one is backed up (`backup.paths` names `/app`),
   as long as the data is read in a helper container. Otherwise, or when the inner mount is read-only or the snapshot has
   nothing of it, it's left as it is, and the restore says so before it asks.
-- A single file mounted inside another mount is left as it is too. To get it back, restore into a directory with `--to`.
+- A single mounted file can't be replaced, so its content is overwritten. The old content is saved next to it when it's
+  inside another mount, and in `/state/before-restore/` otherwise.
 - If something fails after the container was stopped, it stays stopped, since starting an app on half-restored data is
   worse.
 - `backup.stop.with` services aren't stopped for a restore.
