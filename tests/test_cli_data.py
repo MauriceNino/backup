@@ -21,7 +21,7 @@ from backup.config.loader import load_global_config
 from backup.config.model import GlobalConfig
 from backup.discovery import Discovery
 from backup.mounts import Source
-from backup.restore import RestorePlan, plan_restore
+from backup.restore.plan import RestorePlan, plan_restore
 from backup.snapshots import SnapshotInfo, source_tag
 from backup.targets import Mount
 from tests.conftest import ConfigFactory

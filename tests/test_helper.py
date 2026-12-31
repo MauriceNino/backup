@@ -7,7 +7,8 @@ import pytest
 from backup.cli_helpers import run_entry
 from backup.helper import decode_payload, encode_payload, forwarded_env, helper_argv
 from backup.restic import Repository
-from backup.restore import RestoreItem, RestorePlan, plan_from_json, plan_to_json
+from backup.restore.plan import RestoreItem, RestorePlan
+from backup.restore.run import plan_from_json, plan_to_json
 from backup.snapshots import SnapshotInfo
 
 

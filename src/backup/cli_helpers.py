@@ -16,7 +16,9 @@ from urllib.parse import quote
 from backup.docker.client import DockerSource, DockerUnavailableError
 from backup.helper import decode_payload, encode_payload, forwarded_env
 from backup.restic import ResticError, restic_restore
-from backup.restore import RESTORE_ERROR, RestoreError, plan_from_json, restore_in_place
+from backup.restore.plan import RestoreError
+from backup.restore.run import RESTORE_ERROR, plan_from_json
+from backup.restore.swap import restore_in_place
 
 EXEC_FAILED = 125
 

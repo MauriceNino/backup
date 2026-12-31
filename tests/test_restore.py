@@ -7,18 +7,9 @@ from pathlib import Path
 import pytest
 
 from backup.mounts import Source
-from backup.restore import (
-    RestoreError,
-    RestorePlan,
-    describe_plan,
-    escape_glob,
-    existing,
-    not_writable,
-    plan_restore,
-    restore_in_place,
-    restore_to_directory,
-    select_parts,
-)
+from backup.restore.plan import RestoreError, RestorePlan, escape_glob, not_writable, plan_restore, select_parts
+from backup.restore.run import describe_plan, existing, restore_to_directory
+from backup.restore.swap import restore_in_place
 from backup.snapshots import SnapshotInfo, source_tag
 from backup.targets import Mount
 

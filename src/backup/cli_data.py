@@ -20,18 +20,9 @@ from backup.formatting import human_size
 from backup.jobs import Job
 from backup.logs import BOLD, CYAN, DIM, GREEN, MAGENTA, RED, YELLOW, Style, detect_output_style
 from backup.restic import Repository, ResticError, restic_env, run_raw, stream_file
-from backup.restore import (
-    KEPT_PREFIX,
-    RestoreError,
-    RestorePlan,
-    describe_plan,
-    existing,
-    not_writable,
-    plan_restore,
-    restore_in_helper,
-    restore_in_place,
-    restore_to_directory,
-)
+from backup.restore.plan import KEPT_PREFIX, RestoreError, RestorePlan, not_writable, plan_restore
+from backup.restore.run import describe_plan, existing, restore_in_helper, restore_to_directory
+from backup.restore.swap import restore_in_place
 from backup.snapshots import SnapshotError, SnapshotInfo, resolve_snapshot
 from backup.stdin import restore_shell
 

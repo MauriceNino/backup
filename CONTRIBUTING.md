@@ -158,8 +158,9 @@ update one, change the version and both checksums (from `SHA256SUMS` on the rele
   - `jobs.py`, `render.py`, `cli.py`: Building the jobs, printing them, and the `backup` command.
   - `run.py`, `hooks.py`, `restic.py`, `commands.py`: One run of a job, its hooks, restic as a subprocess, and running
     commands. Commands in containers come in as a function, so these don't import the Docker module.
-  - `snapshots.py`, `restore.py`, `cli_data.py`: Choosing a snapshot, planning and doing a restore (no Docker in the
-    first two), and the commands that list and restore.
+  - `snapshots.py`, `cli_data.py`: Choosing a snapshot, and the commands that list and restore.
+  - `restore/`: Planning a restore (`plan.py`), restoring into a directory or through a helper container (`run.py`), and
+    replacing the live data in place (`swap.py`). No Docker in here.
   - `stdin.py`, `containers.py`, `cli_helpers.py`: What a stdin backup runs, stopping and starting containers with crash
     recovery, and the hidden `backup _exec`, `_sqlite` and `_helper` commands that restic and the runs start to stream the
     data, and the `_entry` and `_apply_restore` ones that run inside a helper container.
