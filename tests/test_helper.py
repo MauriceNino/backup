@@ -1,10 +1,11 @@
 import json
 import sys
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
-from backup.cli_helpers import run_entry
+from backup.cli_helpers import _with_absolute_paths, run_entry  # pyright: ignore[reportPrivateUsage]
 from backup.helper import decode_payload, encode_payload, forwarded_env, helper_argv
 from backup.restic import Repository
 from backup.restore.plan import RestoreItem, RestorePlan
@@ -78,6 +79,51 @@ def test_the_entry_point_runs_the_command_with_the_environment_it_was_sent(
     assert env["PATH"] == "/opt/venv/bin"
 
 
+@pytest.mark.parametrize(("command", "folders"), [("restic", ["/backup-data"]), ("python", [])])
+def test_only_restic_starts_in_the_data_folder(
+    monkeypatch: pytest.MonkeyPatch, command: str, folders: list[str]
+) -> None:
+    import io
+    import os
+
+    class Stdin:
+        buffer = io.BytesIO(encode_payload([command], {}))
+
+    changed: list[str] = []
+    monkeypatch.setattr(sys, "stdin", Stdin)
+    monkeypatch.setattr(os, "execvpe", lambda *_: None)
+    monkeypatch.setattr(os.path, "isdir", lambda _: True)
+    monkeypatch.setattr(os, "chdir", changed.append)
+
+    run_entry()
+
+    assert changed == folders
+
+
+@pytest.mark.parametrize("prefix", ["", "local:"])
+def test_a_relative_repository_and_password_file_become_absolute(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prefix: str
+) -> None:
+    (tmp_path / "repo").mkdir()
+    monkeypatch.chdir(tmp_path)
+
+    env = _with_absolute_paths(
+        {"RESTIC_REPOSITORY": f"{prefix}repo", "RESTIC_PASSWORD_FILE": "pw", "RESTIC_PASSWORD": "repo"}
+    )
+
+    assert env == {
+        "RESTIC_REPOSITORY": f"{tmp_path}/repo",
+        "RESTIC_PASSWORD_FILE": f"{tmp_path}/pw",
+        "RESTIC_PASSWORD": "repo",
+    }
+
+
+def test_a_remote_repository_stays_as_it_is() -> None:
+    env = {"RESTIC_REPOSITORY": "s3:https://s3.example.com/bucket"}
+
+    assert _with_absolute_paths(env) == env
+
+
 def test_the_entry_point_without_a_command_fails_and_says_so(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -111,12 +157,13 @@ def test_restic_runs_behind_the_wrapper_with_the_environment_of_the_location(
     monkeypatch.setattr("backup.restic.subprocess.Popen", Process)
     repo = Repository("local", Location(repository="/repo", password="pw"))
 
-    repo.backup_paths(["/data"], [], ["job:x"], helper="abc", env={"DOCKER_HOST": "tcp://proxy:2375"})
+    repo.backup_paths(["/backup-data/srv/data"], [], ["job:x"], helper="abc", env={"DOCKER_HOST": "tcp://proxy:2375"})
 
     [(argv, env)] = started
     assert argv[: len(helper_argv("abc", forward_env=True))] == list(helper_argv("abc", forward_env=True))
     assert argv[len(helper_argv("abc", forward_env=True)) :][:2] == ["restic", "backup"]
-    assert argv[-2:] == ["--", "/data"]
+    # Relative to the data folder, so the snapshot holds the paths of the container
+    assert argv[-2:] == ["--", "srv/data"]
     assert env["RESTIC_PASSWORD"] == "pw"
     assert env["DOCKER_HOST"] == "tcp://proxy:2375"
     # The credentials are in the environment of the process, never in the command line

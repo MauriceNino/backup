@@ -55,6 +55,10 @@ You don't mount the data you back up into the backup container. For each run, it
 container** with the volumes of the container being backed up, mounted read-only. restic runs in there, so snapshots
 hold the same paths the app sees (`/var/www/uploads/...`). The helper is removed when the run ends.
 
+The volumes are mounted below `/backup-data`, so a path of the app can't clash with one of the backup container. restic
+starts in that folder, which keeps it out of the files in a snapshot: a plain `restic restore` gives you the app's
+paths. Only the source path that `restic snapshots` lists includes it.
+
 Creating containers takes more Docker rights than anything else the tool does. If you'd rather not allow it, you can
 [mount the data yourself](./security.mdx#mounting-the-data-yourself).
 

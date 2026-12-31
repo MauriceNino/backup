@@ -12,7 +12,7 @@ import threading
 from collections.abc import Mapping
 from datetime import datetime
 
-from backup.helper import helper_argv
+from backup.helper import HELPER_DATA, helper_argv
 from backup.restore.plan import KEPT_PREFIX, RestoreError, RestoreFunction, RestoreItem, RestorePlan
 from backup.snapshots import SnapshotInfo
 
@@ -20,6 +20,11 @@ _PROGRESS = re.compile(r"\s*\d+%\s*")
 
 # What `backup _apply_restore` prints in front of the reason when the restore in a helper container fails
 RESTORE_ERROR = "RESTORE-ERROR: "
+
+
+def shown_path(item: RestoreItem, path: str) -> str:
+    """Where a file goes, as the user knows it: in a helper container that is the path of the container."""
+    return path.removeprefix(HELPER_DATA) if item.source is not None and item.source.in_helper else path
 
 
 def describe_plan(
@@ -39,10 +44,10 @@ def describe_plan(
     for item in plan.items:
         for part in item.parts:
             where = item.destination if part == "/" else posixpath.join(item.destination, part.lstrip("/"))
-            lines.append(f"  {item.shown(part)}  ->  {where}")
+            lines.append(f"  {item.shown(part)}  ->  {shown_path(item, where)}")
     for item in plan.items:
         if item.file_mount:
-            old = f", the old content is saved to {item.kept}" if item.kept else ""
+            old = f", the old content is saved to {shown_path(item, item.kept)}" if item.kept else ""
             lines.append(f"  {item.shown(item.parts[0])} is a mounted file and is overwritten{old}")
     for path, why in plan.left:
         lines.append(f"  {path} is left as it is, as {why}")
@@ -131,8 +136,8 @@ def plan_from_json(text: str) -> RestorePlan:
 
 def restore_in_helper(plan: RestorePlan, helper: str, env: Mapping[str, str], cancel: threading.Event) -> int:
     """`swap.restore_in_place`, run in a helper container that has the (writable) mounts of the container `helper`.
-    The destinations of the plan are paths of that container, which is where the helper sees them. `env` is the
-    environment of the process that starts the helper: the credentials of the repository, and how to reach Docker."""
+    The destinations of the plan are paths of the helper container (below `HELPER_DATA`). `env` is the environment of
+    the process that starts the helper: the credentials of the repository, and how to reach Docker."""
     argv = [
         *helper_argv(helper, forward_env=True, writable=True),
         sys.executable,

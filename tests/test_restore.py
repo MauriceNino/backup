@@ -9,7 +9,7 @@ import pytest
 
 from backup.mounts import Source
 from backup.restore.plan import RestoreError, RestorePlan, escape_glob, not_writable, plan_restore, select_parts
-from backup.restore.run import describe_plan, existing, plan_from_json, plan_to_json, restore_to_directory
+from backup.restore.run import describe_plan, existing, plan_from_json, plan_to_json, restore_to_directory, shown_path
 from backup.restore.swap import restore_in_place
 from backup.snapshots import SnapshotInfo, source_tag
 from backup.targets import Mount
@@ -163,6 +163,19 @@ class TestPlanInPlace:
         assert "DELETED" in "\n".join(
             describe_plan(RestorePlan(plan.snapshot, plan.items, True, "s", False), None, "l", False)
         )
+
+    def test_describe_shows_the_paths_of_the_container_for_a_restore_in_a_helper(self) -> None:
+        mount = Mount("volume", "/var/www/uploads", "", "up", False)
+        current = {
+            "/var/www/uploads": Source("/var/www/uploads", "/backup-data/var/www/uploads", mount, True, in_helper=True)
+        }
+        plan = plan_restore(SNAPSHOT, ["/var/www/uploads"], stamp="s", node_type=dirs, current=current)
+
+        text = "\n".join(describe_plan(plan, "shop-web-1", "local", will_stop=True))
+
+        assert "/var/www/uploads  ->  /var/www/uploads" in text
+        assert "/backup-data" not in text
+        assert shown_path(plan.items[0], "/backup-data/etc/c.yml.before-restore-s") == "/etc/c.yml.before-restore-s"
 
 
 class FakeRestic:
@@ -549,7 +562,7 @@ class TestNestedMounts:
         assert whole.left == ()
         assert [(i.target_path, i.folder, i.destination) for i in whole.items] == [
             ("/app", "/s/app", str(app)),
-            ("/app/var/uploads", "/s/app/var/uploads", "/app/var/uploads"),
+            ("/app/var/uploads", "/s/app/var/uploads", "/backup-data/app/var/uploads"),
         ]
         assert [(i.target_path, i.parts) for i in plan(["/app/var/uploads/u"]).items] == [("/app/var/uploads", ("/u",))]
         assert plan([], content=False).left == (("/app/var/uploads", "the snapshot has nothing of it"),)

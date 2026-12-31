@@ -19,7 +19,7 @@ def finished(run: "subprocess.CompletedProcess[str]", job: str, result: str) -> 
 def test_every_job_is_valid(stack: Stack) -> None:
     result = stack.backup("jobs")
 
-    for job in (APP, "bkint-bad", "bkint-soft", "bkint-files", "bkint-pg"):
+    for job in (APP, "bkint-bad", "bkint-soft", "bkint-files", "bkint-clash", "bkint-pg"):
         assert job in result.stdout
     assert "PROBLEM" not in result.stdout
 
@@ -105,6 +105,29 @@ def test_stopping_a_container_for_its_backup(stack: Stack) -> None:
     assert _started_at(stack, "files") != before
     assert stack.exec("backup", "ls /state/stopped | wc -l").strip() == "0"
     assert "/files/doc.txt" in stack.backup("files", "bkint-files").stdout
+
+
+def test_volumes_at_the_paths_of_the_backup_container_are_backed_up_and_restored(stack: Stack) -> None:
+    stack.exec("clash", "echo one > /cache/a.txt && echo conf > /config/app.conf && echo x > /cache/skip.tmp")
+
+    assert finished(stack.backup("run", "bkint-clash"), "bkint-clash", "success")
+
+    listing = stack.backup("files", "bkint-clash").stdout
+    assert "/cache/a.txt" in listing
+    assert "/config/app.conf" in listing
+    assert "skip.tmp" not in listing
+    # The data of the app, not what the backup container has there
+    assert "backup.yml" not in listing
+    assert "/backup-data" not in listing
+
+    stack.exec("clash", "echo two > /cache/a.txt && rm /config/app.conf")
+    restore = stack.backup("restore", "bkint-clash", "--in-place", "--yes")
+
+    assert "/backup-data" not in restore.stdout + restore.stderr
+    assert stack.exec("clash", "cat /cache/a.txt /config/app.conf").split() == ["one", "conf"]
+    # The mounts of the backup container are as they were
+    assert stack.exec("backup", "ls /config").split() == ["backup.yml"]
+    assert "a.txt" not in stack.exec("backup", "ls /cache").split()
 
 
 def _started_at(stack: Stack, service: str) -> str:

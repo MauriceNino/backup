@@ -45,6 +45,14 @@ class TestTranslateExcludes:
             "/sources/b/world/region",
         ]
 
+    def test_patterns_without_a_slash_stay_inside_the_data_folder_of_a_helper(self) -> None:
+        assert translate_excludes(["backup*", "!keep", "logs/", "a/b"], ["/backup-data/srv"], "/backup-data") == [
+            "/backup-data/**/backup*",
+            "!/backup-data/**/keep",
+            "/backup-data/**/logs/",
+            "/backup-data/srv/a/b",
+        ]
+
     def test_glob_characters_in_the_root_are_escaped(self) -> None:
         assert translate_excludes(["a/b"], ["/sources/we[ir]d"]) == ["/sources/we\\[ir\\]d/a/b"]
 

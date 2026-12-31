@@ -35,6 +35,7 @@ from typing import Any, BinaryIO, cast
 
 import docker
 from docker.errors import DockerException, NotFound
+from docker.types import Mount as DockerMount
 
 from backup.commands import CommandResult, truncate
 from backup.docker.convert import (
@@ -44,6 +45,7 @@ from backup.docker.convert import (
     target_from_inspect,
     target_from_summary,
 )
+from backup.helper import helper_path
 from backup.targets import Target
 
 LABEL_ENABLE = "backup.enable"
@@ -57,6 +59,43 @@ log = logging.getLogger("backup")
 
 class DockerUnavailableError(Exception):
     """The Docker API can't be reached, or refuses what we ask."""
+
+
+def _data_mounts(details: Mapping[str, Any], writable: bool) -> list[DockerMount]:
+    """The mounts of an inspected container, for a helper container that has them below `HELPER_DATA`. `volumes_from`
+    can't move them there, so they are built from what the container was created with."""
+    propagation = {
+        str(item["Destination"]): str(item.get("Propagation") or "")
+        for item in cast("list[Mapping[str, Any]]", details.get("Mounts") or [])
+    }
+    data: list[DockerMount] = []
+    for mount in target_from_inspect(details).mounts:
+        destination = mount.destination
+        read_only = mount.read_only or not writable
+        if mount.kind == "volume":
+            # An empty volume would otherwise get the files the image of the helper has at that path
+            volume = DockerMount(
+                target=helper_path(destination),
+                source=mount.name or "",
+                type="volume",
+                read_only=read_only,
+                no_copy=True,
+            )
+            if mount.subpath:
+                # The type stubs of the SDK don't know its `subpath` argument
+                cast("dict[str, Any]", volume)["VolumeOptions"]["Subpath"] = mount.subpath
+            data.append(volume)
+        else:
+            data.append(
+                DockerMount(
+                    target=helper_path(destination),
+                    source=mount.source,
+                    type="bind",
+                    read_only=read_only,
+                    propagation=propagation.get(destination) or None,
+                )
+            )
+    return data
 
 
 class ContainerActionError(Exception):
@@ -273,7 +312,7 @@ class DockerSource:
     ) -> int:
         """Run what `payload` says (see `backup.helper`) in a helper container: the image of the backup container, its
         mounts (the state, the cache and local repositories) and its network (so a repository on another container is
-        found), plus the mounts of `target`, read-only unless `writable`, at the paths the target has them.
+        found), plus the mounts of `target`, read-only unless `writable`, below `HELPER_DATA`.
 
         The output goes to `out` and `err` as it comes, and the exit code is the one of the command. The container is
         removed at the end. `on_created` gets its id before it starts, to be able to stop it."""
@@ -283,9 +322,8 @@ class DockerSource:
             raise DockerUnavailableError(reason or "the backup container can't be found")
         details = cast("dict[str, Any]", api.inspect_container(own.id))
         user = str(cast("dict[str, Any]", details.get("Config") or {}).get("User") or "")
-        host_config = api.create_host_config(
-            volumes_from=[own.id, f"{target}:{'rw' if writable else 'ro'}"], network_mode=f"container:{own.id}"
-        )
+        data = _data_mounts(cast("dict[str, Any]", api.inspect_container(target)), writable)
+        host_config = api.create_host_config(volumes_from=[own.id], mounts=data, network_mode=f"container:{own.id}")
         created = api.create_container(
             str(details["Image"]),
             command=["_entry"],

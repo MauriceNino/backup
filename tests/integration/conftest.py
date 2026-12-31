@@ -69,6 +69,18 @@ services:
       backup.locations: local
       backup.stop: 'true'
 
+  # Its volumes are where the backup container has its own, and only a helper container can read them
+  clash:
+    image: alpine
+    command: sleep infinity
+    volumes:
+      - clash-cache:/cache
+      - clash-config:/config
+    labels:
+      backup.enable: 'true'
+      backup.locations: local
+      backup.exclude: '*.tmp'
+
   pg:
     image: postgres:17
     environment:
@@ -100,6 +112,8 @@ volumes:
   uploads: {{}}
   state: {{}}
   cache: {{}}
+  clash-cache: {{}}
+  clash-config: {{}}
 """
 
 CONFIG = """

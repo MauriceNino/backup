@@ -13,6 +13,7 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 
+from backup.helper import helper_path
 from backup.mounts import Source
 from backup.snapshots import SnapshotInfo
 from backup.targets import Mount
@@ -195,6 +196,10 @@ class _InPlacePlanner:
                 items.append(item)
         return items, self.left
 
+    def _extra_source(self, target: str) -> Source:
+        """A mount that isn't backed up on its own. Only a helper container gets to restore those."""
+        return Source(target, helper_path(target), self.mounts[target], writable=True, in_helper=True)
+
     def _item(self, target: str, parts: Sequence[str], folder: str) -> RestoreItem | None:
         # A mount that isn't a source of the snapshot, found inside one that is
         extra = target not in self.local_of
@@ -204,7 +209,7 @@ class _InPlacePlanner:
             return None
         if kind is None:
             raise _missing(self.snapshot, folder)
-        source = Source(target, target, self.mounts[target], writable=True) if extra else self.current.get(target)
+        source = self._extra_source(target) if extra else self.current.get(target)
         if source is None:
             raise RestoreError(
                 f"{target} isn't mounted in the container any more, so it can't be restored in place. "
@@ -259,8 +264,8 @@ class _InPlacePlanner:
         `spare` when the folder around it is the container's own file system."""
         suffix = f"{KEPT_PREFIX}{self.stamp}"
         if nested and self.helper:
-            # A helper container sees the file where the container does
-            return (self.current[target].local_path if target in self.current else target) + suffix
+            # A helper container sees the file in the mount around it, like the container does
+            return (self.current[target].local_path if target in self.current else helper_path(target)) + suffix
         around = max((path for path in self.current if _contains(path, target)), key=len, default=None)
         if around is not None:
             return posixpath.join(self.current[around].local_path, posixpath.relpath(target, around)) + suffix

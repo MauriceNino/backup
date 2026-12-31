@@ -24,6 +24,7 @@ from backup.config.resolve import JobLocation
 from backup.containers import ContainerControl, StopError, StopGroup, StoppedStore, start_containers, stop_containers
 from backup.errors import ConfigError
 from backup.formatting import human_size
+from backup.helper import HELPER_DATA
 from backup.hooks import Hook, HookContext, Phase, Result, parse_hooks, run_phase
 from backup.jobs import Job
 from backup.locks import LocationLocks
@@ -491,8 +492,10 @@ class JobRunner:
         file_paths = settings.file_paths
         files = [s for s in job.mounts.sources if file_paths is None or s.target_path in file_paths]
         paths = [source.local_path for source in files]
-        tags = [job_tag(name), FILES_TAG, *(source_tag(s.local_path, s.target_path) for s in files)]
-        excludes = translate_excludes(settings.exclude.value if settings.exclude else (), paths)
+        tags = [job_tag(name), FILES_TAG, *(source_tag(s.snapshot_path, s.target_path) for s in files)]
+        excludes = translate_excludes(
+            settings.exclude.value if settings.exclude else (), paths, HELPER_DATA if job.mounts.helper else None
+        )
         if database is not None and files:
             # A copy of the files of a live database isn't a backup of it, and a stale journal next to the restored
             # database would break it: the stdin backup is the one of the database

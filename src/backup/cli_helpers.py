@@ -14,7 +14,7 @@ from types import FrameType
 from urllib.parse import quote
 
 from backup.docker.client import DockerSource, DockerUnavailableError
-from backup.helper import decode_payload, encode_payload, forwarded_env
+from backup.helper import HELPER_DATA, decode_payload, encode_payload, forwarded_env
 from backup.restic import ResticError, restic_restore
 from backup.restore.plan import RestoreError
 from backup.restore.run import RESTORE_ERROR, plan_from_json
@@ -90,6 +90,19 @@ def run_helper(container: str, command: list[str], *, forward_env: bool, writabl
     return EXEC_FAILED
 
 
+def _with_absolute_paths(env: Mapping[str, str]) -> dict[str, str]:
+    """`env` with the repository and the password file as absolute paths, so restic can start in another folder."""
+    result = dict(env)
+    if repository := result.get("RESTIC_REPOSITORY"):
+        path = repository.removeprefix("local:")
+        # Only what exists is a path, `s3:…` and the like stay
+        if os.path.exists(path):
+            result["RESTIC_REPOSITORY"] = os.path.abspath(path)
+    if password_file := result.get("RESTIC_PASSWORD_FILE"):
+        result["RESTIC_PASSWORD_FILE"] = os.path.abspath(password_file)
+    return result
+
+
 def run_entry() -> int:
     """The start of a helper container: reads the command and its environment from the first line of stdin and becomes
     that command, so it is the main process of the container and gets its signals."""
@@ -99,7 +112,13 @@ def run_entry() -> int:
         sys.stderr.write(f"{error}\n")
         return EXEC_FAILED
     try:
-        os.execvpe(argv[0], argv, {**os.environ, **extra})  # noqa: S606
+        # A backup names its paths relative to the data folder. Only restic starts in there: Python would import modules
+        # from the folder it starts in.
+        env = {**os.environ, **extra}
+        if argv[0] == "restic" and os.path.isdir(HELPER_DATA):
+            env = _with_absolute_paths(env)
+            os.chdir(HELPER_DATA)
+        os.execvpe(argv[0], argv, env)  # noqa: S606
     except OSError as error:
         sys.stderr.write(f"can't run {argv[0]}: {error.strerror}\n")
     return EXEC_FAILED

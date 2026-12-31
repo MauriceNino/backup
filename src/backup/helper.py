@@ -1,4 +1,4 @@
-"""Running a command in a helper container that has the mounts of another container (`--volumes-from`).
+"""Running a command in a helper container that has the mounts of another container, below `HELPER_DATA`.
 
 The core only knows the command line of the process that does it (`helper_argv`, which is `backup _helper`, see
 `backup.cli_helpers`): it starts the container, runs the command in it and passes its output and exit code on, so it can
@@ -15,6 +15,16 @@ from collections.abc import Mapping, Sequence
 
 # Not passed on: the helper container has its own, and the Docker variables only tell how to reach the Docker API
 _OWN_VARIABLES = ("PATH", "HOME", "TMPDIR", "HOSTNAME")
+
+
+# The folder of a helper container that holds the data: nothing of the backup container is mounted there, so no path of
+# a target can clash with one of its mounts
+HELPER_DATA = "/backup-data"
+
+
+def helper_path(path: str) -> str:
+    """Where a helper container sees the path `path` of the container it reads."""
+    return HELPER_DATA + path
 
 
 def helper_argv(container: str, *, forward_env: bool = False, writable: bool = False) -> tuple[str, ...]:

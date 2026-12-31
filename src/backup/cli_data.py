@@ -21,7 +21,7 @@ from backup.jobs import Job
 from backup.logs import BOLD, CYAN, DIM, GREEN, MAGENTA, RED, YELLOW, Style, detect_output_style
 from backup.restic import Repository, ResticError, restic_env, run_raw, stream_file
 from backup.restore.plan import KEPT_PREFIX, RestoreError, RestoreFunction, RestorePlan, not_writable, plan_restore
-from backup.restore.run import describe_plan, existing, restore_in_helper, restore_to_directory
+from backup.restore.run import describe_plan, existing, restore_in_helper, restore_to_directory, shown_path
 from backup.restore.swap import restore_in_place
 from backup.snapshots import SnapshotError, SnapshotInfo, resolve_snapshot
 from backup.stdin import restore_shell
@@ -701,7 +701,7 @@ def _perform(
         if any(not item.file_mount for plan in plans for item in plan.items):
             _say("info", f"What was there before is in the folders and files called {marker}. Remove them when done.")
         for item in (item for plan in plans for item in plan.items if item.kept):
-            _say("info", f"The old content of {item.shown(item.parts[0])} is in {item.kept}")
+            _say("info", f"The old content of {item.shown(item.parts[0])} is in {shown_path(item, item.kept)}")
     return 0
 
 

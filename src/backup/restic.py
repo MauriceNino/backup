@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import posixpath
 import re
 import shlex
 import signal
@@ -15,7 +16,7 @@ from typing import Any, Protocol, cast
 
 from backup.config.model import Location
 from backup.config.types import Retention
-from backup.helper import helper_argv
+from backup.helper import HELPER_DATA, helper_argv
 from backup.snapshots import FILES_TAG, SnapshotInfo, parse_snapshots, stdin_tag
 
 log = logging.getLogger("backup")
@@ -93,19 +94,22 @@ def literal_exclude(path: str) -> str:
     return _GLOB.sub(lambda match: "\\" + match.group(1), path)
 
 
-def translate_excludes(patterns: Sequence[str], roots: Sequence[str]) -> list[str]:
+def translate_excludes(patterns: Sequence[str], roots: Sequence[str], below: str | None = None) -> list[str]:
     """`backup.exclude` patterns are relative to the backed-up paths, restic matches them against whole paths.
 
     A pattern without a `/` (`*.jar`, `cache`) matches at any depth in both, so it stays. A pattern with one
     (`plugins/*.jar`) is anchored at the backed-up path, so it is written out for each root. `!` re-includes keep their
     place in the order, which is what makes `*.jar` followed by `!plugins/*.jar` work.
+
+    `below` is a folder the data is in only for us (the one of a helper container): a pattern without a `/` is limited
+    to what is inside it, or `backup*` would match the folder itself and leave everything out.
     """
     result: list[str] = []
     for pattern in patterns:
         negate = pattern.startswith("!")
         body = pattern[1:] if negate else pattern
         if "/" not in body.rstrip("/"):
-            result.append(pattern)
+            result.append(pattern if below is None else f"{'!' if negate else ''}{below}/**/{body}")
             continue
         for root in roots:
             escaped = _GLOB.sub(lambda match: "\\" + match.group(1), root.rstrip("/"))
@@ -371,12 +375,13 @@ class Repository:
         env: Mapping[str, str] | None = None,
     ) -> BackupOutcome:
         """Back up paths. With `helper` (a container), restic runs in a helper container that has its mounts, so the
-        paths are the ones of that container. `env` is for the process that starts it (how to reach Docker)."""
+        paths are below `HELPER_DATA`. `env` is for the process that starts it (how to reach Docker)."""
         args = ["backup", "--json", "--host", HOST]
         for tag in tags:
             args += ["--tag", tag]
         args += [f"--exclude={pattern}" for pattern in excludes]
-        args += ["--", *paths]
+        # restic runs in `HELPER_DATA` there: given relative paths, it stores them without that folder
+        args += ["--", *(posixpath.relpath(path, HELPER_DATA) if helper else path for path in paths)]
         wrapper = helper_argv(helper, forward_env=True) if helper else ()
         done = self._call(*args, extra_env=env, wrapper=wrapper)
         return self._outcome(done, "backup")

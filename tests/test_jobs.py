@@ -90,7 +90,7 @@ def test_unmatched_mount_is_read_in_a_helper_container_by_default(make_config: C
     assert job.ok, job.problems
     assert job.mounts is not None
     assert job.mounts.helper == "id-a"
-    assert [(s.target_path, s.local_path) for s in job.mounts.sources] == [("/var/lib/db", "/var/lib/db")]
+    assert [(s.target_path, s.local_path) for s in job.mounts.sources] == [("/var/lib/db", "/backup-data/var/lib/db")]
 
 
 def test_mounts_of_the_backup_container_are_used_when_they_have_all_the_data(make_config: ConfigFactory) -> None:

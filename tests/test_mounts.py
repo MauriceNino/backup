@@ -1,3 +1,5 @@
+import pytest
+
 from backup.mounts import plan_mounts, suggest_mount
 from backup.targets import Mount
 
@@ -164,7 +166,7 @@ def test_a_writable_bind_wins_among_equally_specific_ones_but_specific_beats_wri
 class TestHelperContainer:
     """Data that the backup container doesn't mount is read in a helper container with the mounts of the target."""
 
-    def test_missing_mounts_are_read_through_the_helper_at_the_paths_of_the_target(self) -> None:
+    def test_missing_mounts_are_read_through_the_helper_below_the_data_folder(self) -> None:
         target = [volume("shop_db", "/var/lib/db"), bind("/srv/app/files", "/files", ro=True)]
 
         plan = plan_mounts(target, [], None, helper="abc")
@@ -172,15 +174,16 @@ class TestHelperContainer:
         assert plan.problems == ()
         assert plan.helper == "abc"
         assert [(s.target_path, s.local_path, s.writable) for s in plan.sources] == [
-            ("/var/lib/db", "/var/lib/db", True),
-            ("/files", "/files", False),
+            ("/var/lib/db", "/backup-data/var/lib/db", True),
+            ("/files", "/backup-data/files", False),
         ]
         assert [s.target_read_only for s in plan.sources] == [False, True]
+        assert [s.snapshot_path for s in plan.sources] == ["/var/lib/db", "/files"]
 
     def test_backup_paths_still_limit_what_is_read(self) -> None:
         plan = plan_mounts([volume("db", "/data")], [], ["/data/media"], helper="abc")
 
-        assert [(s.target_path, s.local_path) for s in plan.sources] == [("/data/media", "/data/media")]
+        assert [(s.target_path, s.local_path) for s in plan.sources] == [("/data/media", "/backup-data/data/media")]
 
     def test_nothing_is_changed_when_the_backup_container_mounts_all_of_the_data(self) -> None:
         plan = plan_mounts([volume("db", "/data")], [volume("db", "/sources/db", ro=True)], None, helper="abc")
@@ -194,7 +197,7 @@ class TestHelperContainer:
         plan = plan_mounts(target, [volume("a", "/sources/a", ro=True)], None, helper="abc")
 
         assert plan.helper == "abc"
-        assert [s.local_path for s in plan.sources] == ["/a", "/b"]
+        assert [s.local_path for s in plan.sources] == ["/backup-data/a", "/backup-data/b"]
 
     def test_without_a_helper_a_missing_mount_is_a_problem(self) -> None:
         plan = plan_mounts([volume("db", "/data")], [], None)
@@ -207,25 +210,18 @@ class TestHelperContainer:
 
         assert "isn't inside a volume or bind mount" in plan.problems[0]
 
-    def test_a_mount_of_the_backup_container_at_the_same_place_for_other_data_is_a_problem(self) -> None:
-        own = [volume("backup_cache", "/cache")]
+    @pytest.mark.parametrize("path", ["/cache", "/config", "/state/app"])
+    def test_paths_the_backup_container_uses_are_no_problem(self, path: str) -> None:
+        own = [volume("backup_cache", "/cache"), volume("backup_state", "/state"), bind("/srv/conf", "/config")]
 
-        plan = plan_mounts([volume("app_cache", "/cache"), volume("db", "/data")], own, None, helper="abc")
-
-        assert plan.sources == ()
-        assert plan.helper is None
-        assert "/cache is also a mount of the backup container" in plan.problems[0]
-        assert "- app_cache:/sources/app_cache:ro" in plan.problems[0]
-
-    def test_a_mount_inside_one_of_the_backup_container_is_a_problem_too(self) -> None:
-        plan = plan_mounts([volume("app", "/state/app")], [volume("backup_state", "/state")], None, helper="abc")
-
-        assert "/state/app is also a mount of the backup container" in plan.problems[0]
-
-    def test_the_same_data_at_the_same_place_is_no_clash(self) -> None:
-        socket = bind("/var/run/docker.sock", "/var/run/docker.sock", ro=True)
-
-        plan = plan_mounts([socket, volume("db", "/data")], [socket], None, helper="abc")
+        plan = plan_mounts([volume("app", path)], own, None, helper="abc")
 
         assert plan.problems == ()
-        assert plan.helper == "abc"
+        assert plan.sources[0].local_path == f"/backup-data{path}"
+
+    @pytest.mark.parametrize("destination", ["/backup-data", "/backup-data/app"])
+    def test_a_mount_of_the_backup_container_in_the_data_folder_is_a_problem(self, destination: str) -> None:
+        plan = plan_mounts([volume("db", "/data")], [volume("other", destination)], None, helper="abc")
+
+        assert plan.sources == ()
+        assert f"has a mount at {destination}" in plan.problems[0]

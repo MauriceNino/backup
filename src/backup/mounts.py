@@ -5,13 +5,16 @@ only a convention). A target mount belongs to one of its own mounts when it is t
 the host, or a directory inside a bind mount of a parent directory.
 
 Without those mounts (and unless `BACKUP_MOUNTS=manual`), the data is read in a helper container that has the mounts of
-the target (`--volumes-from`). It sees them where the target does, so the paths of the target are the paths it reads.
+the target. It has them below `/backup-data` (`/var/www/uploads` of the target is
+`/backup-data/var/www/uploads` there), so no path of a target can clash with a mount of the backup container. restic
+runs from `/backup-data` with relative paths, so snapshots hold the paths of the target.
 """
 
 import posixpath
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from backup.helper import HELPER_DATA, helper_path
 from backup.targets import Mount
 
 
@@ -27,6 +30,13 @@ class Source:
     writable: bool
     # The container itself mounts it read-only: no mount of the backup container can change that
     target_read_only: bool = False
+    # Read in a helper container
+    in_helper: bool = False
+
+    @property
+    def snapshot_path(self) -> str:
+        """The path of the data inside a snapshot."""
+        return self.target_path if self.in_helper else self.local_path
 
 
 @dataclass(frozen=True)
@@ -86,46 +96,26 @@ def suggest_mount(target_mount: Mount) -> str:
     return f"- {target_mount.source}:/sources/{folder}:ro"
 
 
-def _same_data(a: Mount, b: Mount) -> bool:
-    if a.kind != b.kind:
-        return False
-    return (a.name, a.subpath) == (b.name, b.subpath) if a.kind == "volume" else a.source == b.source
-
-
-def _clashes(target_mounts: Sequence[Mount], own_mounts: Sequence[Mount]) -> list[str]:
-    """Where the target and the backup container mount different data at the same place (or one inside the other). A
-    helper container has the mounts of both, so one would hide the other."""
-    found: list[str] = []
-    for mount in target_mounts:
-        for own in own_mounts:
-            if mount.destination == own.destination and _same_data(mount, own):
-                continue
-            if _within(mount.destination, own.destination) is not None or (
-                _within(own.destination, mount.destination) is not None
-            ):
-                found.append(mount.destination)
-                break
-    return found
-
-
 def _through_helper(
     requests: Sequence[tuple[str, Mount]],
-    target_mounts: Sequence[Mount],
     own_mounts: Sequence[Mount],
     problems: list[str],
     helper: str,
 ) -> MountPlan:
-    clashes = _clashes(target_mounts, own_mounts)
-    if clashes:
-        lines = dict.fromkeys(suggest_mount(mount) for _, mount in requests)
+    # The helper container has the mounts of the backup container too
+    taken = [
+        own.destination
+        for own in own_mounts
+        if _within(own.destination, HELPER_DATA) is not None or _within(HELPER_DATA, own.destination) is not None
+    ]
+    if taken:
         problems.append(
-            f"{', '.join(clashes)} is also a mount of the backup container, for other data, so a helper container "
-            "can't read the data of this container. Add this to the volumes of the backup container instead: "
-            + " ".join(lines)
+            f"the backup container has a mount at {', '.join(taken)}, but {HELPER_DATA} is where a helper container "
+            "has the data it reads. Mount it somewhere else"
         )
         return MountPlan((), tuple(problems))
     sources = tuple(
-        Source(path, path, mount, writable=not mount.read_only, target_read_only=mount.read_only)
+        Source(path, helper_path(path), mount, not mount.read_only, target_read_only=mount.read_only, in_helper=True)
         for path, mount in requests
     )
     return MountPlan(sources, tuple(problems), helper)
@@ -163,7 +153,7 @@ def plan_mounts(
 
     located = [(path, target_mount, _find_local(target_mount, own_mounts)) for path, target_mount in requests]
     if helper is not None and any(found is None for _, _, found in located):
-        return _through_helper(requests, target_mounts, own_mounts, problems, helper)
+        return _through_helper(requests, own_mounts, problems, helper)
 
     missing: set[str] = set()
     for path, target_mount, found in located:

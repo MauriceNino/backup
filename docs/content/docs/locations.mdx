@@ -158,6 +158,9 @@ in `env`, as above, or mount an `rclone.conf` and point `RCLONE_CONFIG` at it. S
 like Google Drive or OneDrive, need a token: create it with `rclone authorize` on a computer with a browser, see
 [remote setup](https://rclone.org/remote_setup/).
 
+File paths in `env` have to be absolute, like `RCLONE_CONFIG: /config/rclone.conf`. This goes for every location, also
+for `RESTIC_CACERT` or a file that `RESTIC_PASSWORD_COMMAND` reads.
+
 </Tab>
 </Tabs>
 
